@@ -20,6 +20,106 @@ use macro_file::MacroFile;
 
 const SETTINGS_ICON: &str = "⚙";
 
+#[derive(Clone, Copy)]
+enum ToolbarIcon {
+    Record,
+    Play,
+    Stop,
+    Open,
+    Save,
+    Clear,
+}
+
+fn toolbar_button(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    description: &str,
+    icon: ToolbarIcon,
+) -> bool {
+    let response = ui
+        .add_enabled(
+            enabled,
+            egui::Button::new(format!("\n{label}")).min_size(egui::vec2(80.0, 60.0)),
+        )
+        .on_hover_text(description);
+    response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, description));
+    let center = response.rect.center_top() + egui::vec2(0.0, 19.0);
+    let color = if !enabled {
+        ui.visuals().weak_text_color()
+    } else {
+        match icon {
+            ToolbarIcon::Record | ToolbarIcon::Stop | ToolbarIcon::Clear => {
+                Color32::from_rgb(220, 65, 65)
+            }
+            ToolbarIcon::Play => Color32::from_rgb(50, 165, 90),
+            ToolbarIcon::Open | ToolbarIcon::Save => Color32::from_rgb(75, 135, 205),
+        }
+    };
+    let painter = ui.painter();
+    let point = |x, y| center + egui::vec2(x, y);
+    let stroke = egui::Stroke::new(2.0_f32, color);
+    match icon {
+        ToolbarIcon::Record => {
+            painter.circle_filled(center, 9.0, color);
+        }
+        ToolbarIcon::Play => {
+            painter.add(egui::Shape::convex_polygon(
+                vec![point(-7.0, -10.0), point(10.0, 0.0), point(-7.0, 10.0)],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        ToolbarIcon::Stop => {
+            painter.rect_filled(
+                egui::Rect::from_center_size(center, egui::vec2(17.0, 17.0)),
+                2.0,
+                color,
+            );
+        }
+        ToolbarIcon::Open => {
+            painter.line_segment([point(-10.0, -6.0), point(-10.0, 9.0)], stroke);
+            painter.line_segment([point(-10.0, 9.0), point(10.0, 9.0)], stroke);
+            painter.line_segment([point(10.0, 9.0), point(10.0, -4.0)], stroke);
+            painter.line_segment([point(-10.0, -6.0), point(-3.0, -6.0)], stroke);
+            painter.line_segment([point(-3.0, -6.0), point(-1.0, -3.0)], stroke);
+            painter.line_segment([point(-1.0, -3.0), point(10.0, -3.0)], stroke);
+        }
+        ToolbarIcon::Save => {
+            painter.rect_stroke(
+                egui::Rect::from_center_size(center, egui::vec2(20.0, 20.0)),
+                1.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(point(0.0, -5.0), egui::vec2(10.0, 6.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+            painter.rect_stroke(
+                egui::Rect::from_center_size(point(0.0, 6.0), egui::vec2(13.0, 6.0)),
+                0.0,
+                stroke,
+                egui::StrokeKind::Inside,
+            );
+        }
+        ToolbarIcon::Clear => {
+            painter.line_segment(
+                [point(-8.0, -8.0), point(8.0, 8.0)],
+                egui::Stroke::new(3.0_f32, color),
+            );
+            painter.line_segment(
+                [point(8.0, -8.0), point(-8.0, 8.0)],
+                egui::Stroke::new(3.0_f32, color),
+            );
+        }
+    }
+    response.clicked()
+}
+
 enum UpdateMessage {
     Checked(Result<Option<updater::AvailableUpdate>, String>),
     InstallStarted(Result<(), String>),
@@ -515,18 +615,13 @@ impl eframe::App for ClickCraft {
             ui.separator();
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(
-                        !self.listener_failed && mode != Mode::Playing,
-                        egui::Button::new(if mode == Mode::Recording {
-                            "■ Stop recording"
-                        } else {
-                            "● Record"
-                        })
-                        .min_size(egui::vec2(125.0, 38.0)),
-                    )
-                    .clicked()
-                {
+                if toolbar_button(
+                    ui,
+                    !self.listener_failed && mode != Mode::Playing,
+                    if mode == Mode::Recording { "Stop" } else { "Record" },
+                    if mode == Mode::Recording { "Stop recording (F8)" } else { "Start recording (F8)" },
+                    if mode == Mode::Recording { ToolbarIcon::Stop } else { ToolbarIcon::Record },
+                ) {
                     self.state
                         .lock()
                         .expect("state lock poisoned")
@@ -534,46 +629,19 @@ impl eframe::App for ClickCraft {
                     self.path = None;
                 }
                 if mode == Mode::Playing {
-                    if ui
-                        .add(egui::Button::new("■ Stop playback").min_size(egui::vec2(125.0, 38.0)))
-                        .clicked()
-                    {
+                    if toolbar_button(ui, true, "Stop", "Stop playback (F9)", ToolbarIcon::Stop) {
                         self.cancel.store(true, Ordering::SeqCst);
                     }
-                } else if ui
-                    .add_enabled(
-                        mode == Mode::Idle && count > 0,
-                        egui::Button::new("▶ Play").min_size(egui::vec2(125.0, 38.0)),
-                    )
-                    .clicked()
-                {
+                } else if toolbar_button(ui, mode == Mode::Idle && count > 0, "Play", "Play recording (F9)", ToolbarIcon::Play) {
                     self.play(ctx);
                 }
-                if ui
-                    .add_enabled(
-                        mode == Mode::Idle,
-                        egui::Button::new("Open…").min_size(egui::vec2(75.0, 38.0)),
-                    )
-                    .clicked()
-                {
+                if toolbar_button(ui, mode == Mode::Idle, "Open", "Open recording", ToolbarIcon::Open) {
                     self.open();
                 }
-                if ui
-                    .add_enabled(
-                        mode == Mode::Idle && count > 0,
-                        egui::Button::new("Save…").min_size(egui::vec2(75.0, 38.0)),
-                    )
-                    .clicked()
-                {
+                if toolbar_button(ui, mode == Mode::Idle && count > 0, "Save", "Save recording", ToolbarIcon::Save) {
                     self.save();
                 }
-                if ui
-                    .add_enabled(
-                        mode == Mode::Idle && count > 0,
-                        egui::Button::new("Clear").min_size(egui::vec2(60.0, 38.0)),
-                    )
-                    .clicked()
-                {
+                if toolbar_button(ui, mode == Mode::Idle && count > 0, "Clear", "Clear recording", ToolbarIcon::Clear) {
                     let _pause = HotkeyPause::new(&self.state);
                     if self.confirm_discard() {
                         let mut state = self.state.lock().expect("state lock poisoned");
@@ -645,6 +713,65 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbar_buttons_fit_and_respect_enabled_state() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 360.0));
+        let mut clicked = false;
+        let mut render = |events, enabled| {
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                events,
+                ..Default::default()
+            };
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        clicked = toolbar_button(
+                            ui,
+                            enabled,
+                            "Record",
+                            "Start recording",
+                            ToolbarIcon::Record,
+                        );
+                        toolbar_button(ui, false, "Play", "Play recording", ToolbarIcon::Play);
+                        toolbar_button(ui, true, "Open", "Open recording", ToolbarIcon::Open);
+                        toolbar_button(ui, false, "Save", "Save recording", ToolbarIcon::Save);
+                        toolbar_button(ui, false, "Clear", "Clear recording", ToolbarIcon::Clear);
+                        assert!(ui.min_rect().right() <= screen.right());
+                    });
+                });
+            });
+            clicked
+        };
+        let pos = egui::pos2(45.0, 35.0);
+        let press = || {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]
+        };
+        let release = || {
+            vec![egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }]
+        };
+        render(vec![], false);
+        render(press(), false);
+        assert!(!render(release(), false));
+        render(vec![], true);
+        render(press(), true);
+        assert!(render(release(), true));
+    }
 
     #[test]
     fn settings_icon_is_available_in_default_font() {

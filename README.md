@@ -22,6 +22,8 @@ The [GitHub Releases](https://github.com/scorpionlegend/ClickCraft/releases) pag
 
 The Windows and macOS downloads are currently unsigned; Windows may show a SmartScreen warning, and macOS may warn that the app is not notarized. Trusted macOS distribution requires an Apple Developer ID signing certificate and notarization.
 
+Because macOS releases are unsigned, Accessibility permission may not carry over after an update. If ClickCraft is already listed but input does not work, remove its old entry, add the updated app again, and restart it. Consistently signing future releases with the same Developer ID can help macOS recognize updates as the same app; the first signed release may still need to be authorized again.
+
 The Release workflow can also be run manually to test packaging without publishing a release. The RPM metadata records that no project license has been declared.
 
 ## Updates
@@ -43,5 +45,7 @@ On Windows, macOS, and Linux, open **Settings** in the app and enable **Automati
 Macros use absolute screen coordinates and physical key positions. Use the same display arrangement, scaling, and keyboard layout when replaying. Playback sends real input to the active desktop; review the target and use a start delay, especially with repeated playback. Cancelling playback attempts to release any keys or buttons it pressed. Recording may contain sensitive input; store macro files accordingly.
 
 The input backend currently does not capture drag movement or middle-button clicks on macOS, and some system-reserved or unsupported keys and buttons may not replay on every platform.
+
+ClickCraft uses a vendored `rdev` 0.5.3 with a macOS listener patch that skips unused text translation while retaining physical input events. The macOS regression tests can be run with `cargo test --manifest-path vendor/rdev/Cargo.toml --locked --release --lib physical_`.
 
 ClickCraft is an independent project inspired by the basic record-and-replay workflow of TinyTask. It does not include TinyTask's executable compilation feature.

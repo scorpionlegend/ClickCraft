@@ -67,6 +67,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - name: Test macOS physical input conversion
+        run: CARGO_TARGET_DIR=target/rdev-tests cargo test --manifest-path vendor/rdev/Cargo.toml --locked --release --lib physical_
       - name: Install cargo-bundle
         run: cargo install cargo-bundle --version 0.12.0 --locked
       - name: Build app and DMG
