@@ -1,0 +1,130 @@
+use rdev::{EventType, Key};
+use serde::{Deserialize, Serialize};
+
+const FORMAT_VERSION: u32 = 1;
+const MAX_EVENTS: usize = 1_000_000;
+const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimedEvent {
+    pub at_ms: u64,
+    pub event: EventType,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MacroFile {
+    pub version: u32,
+    pub events: Vec<TimedEvent>,
+}
+
+impl MacroFile {
+    pub fn new(events: Vec<TimedEvent>) -> Self {
+        Self {
+            version: FORMAT_VERSION,
+            events,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.version != FORMAT_VERSION {
+            return Err(format!("Unsupported macro version: {}", self.version));
+        }
+        if self.events.len() > MAX_EVENTS {
+            return Err("Macro contains too many events.".into());
+        }
+        let mut previous = 0;
+        for event in &self.events {
+            if event.at_ms < previous || event.at_ms > MAX_DURATION_MS {
+                return Err("Macro timestamps must be ordered and within 24 hours.".into());
+            }
+            match event.event {
+                EventType::KeyPress(Key::F8 | Key::F9)
+                | EventType::KeyRelease(Key::F8 | Key::F9) => {
+                    return Err("F8 and F9 are reserved for ClickCraft controls.".into());
+                }
+                EventType::MouseMove { x, y } if !x.is_finite() || !y.is_finite() => {
+                    return Err("Macro contains an invalid mouse position.".into());
+                }
+                EventType::Wheel { delta_x, delta_y }
+                    if delta_x.unsigned_abs() > 1000 || delta_y.unsigned_abs() > 1000 =>
+                {
+                    return Err("Macro contains an excessive scroll event.".into());
+                }
+                _ => {}
+            }
+            previous = event.at_ms;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macro_round_trip_preserves_events() {
+        let original = MacroFile::new(vec![
+            TimedEvent {
+                at_ms: 20,
+                event: EventType::MouseMove { x: 10.0, y: 30.0 },
+            },
+            TimedEvent {
+                at_ms: 50,
+                event: EventType::KeyPress(Key::KeyA),
+            },
+            TimedEvent {
+                at_ms: 80,
+                event: EventType::KeyRelease(Key::KeyA),
+            },
+        ]);
+        let json = serde_json::to_string(&original).unwrap();
+        let restored: MacroFile = serde_json::from_str(&json).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.events[1].event, EventType::KeyPress(Key::KeyA));
+        assert_eq!(restored.events[2].at_ms, 80);
+    }
+
+    #[test]
+    fn rejects_invalid_macros() {
+        let cases = [
+            MacroFile {
+                version: 2,
+                events: vec![],
+            },
+            MacroFile::new(vec![
+                TimedEvent {
+                    at_ms: 10,
+                    event: EventType::KeyPress(Key::KeyA),
+                },
+                TimedEvent {
+                    at_ms: 9,
+                    event: EventType::KeyRelease(Key::KeyA),
+                },
+            ]),
+            MacroFile::new(vec![TimedEvent {
+                at_ms: 0,
+                event: EventType::KeyPress(Key::F8),
+            }]),
+            MacroFile::new(vec![TimedEvent {
+                at_ms: 0,
+                event: EventType::MouseMove {
+                    x: f64::NAN,
+                    y: 0.0,
+                },
+            }]),
+            MacroFile::new(vec![TimedEvent {
+                at_ms: 0,
+                event: EventType::Wheel {
+                    delta_x: i64::MIN,
+                    delta_y: 0,
+                },
+            }]),
+        ];
+        for case in cases {
+            assert!(case.validate().is_err());
+        }
+    }
+}
