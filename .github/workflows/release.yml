@@ -14,17 +14,30 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-bundle
-        run: cargo install cargo-bundle --version 0.12.0 --locked
       - name: Build executable and MSI
         shell: pwsh
         run: |
-          cargo bundle --release --format msi
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq clickcraft).version
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/clickcraft.exe "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.exe"
-          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
-          if (-not $msi) { throw "cargo-bundle did not produce an MSI" }
-          Copy-Item $msi.FullName "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.msi"
+          candle.exe -nologo -arch x64 "-dVersion=$version" -out target/release/clickcraft.wixobj packaging/windows/ClickCraft.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          light.exe -nologo -out "dist/ClickCraft-$env:GITHUB_REF_NAME-windows-x86_64.msi" target/release/clickcraft.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/clickcraft.exe "dist/ClickCraft-$env:GITHUB_REF_NAME-windows-x86_64.exe"
+      - name: Verify MSI installation
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path "dist/ClickCraft-$env:GITHUB_REF_NAME-windows-x86_64.msi").Path
+          $install = Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "MSI installation failed: $($install.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles/ClickCraft/clickcraft.exe")) { throw "Installed executable not found" }
+          $uninstall = Start-Process msiexec.exe -ArgumentList "/x", "`"$msi`"", "/qn", "/norestart" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "MSI uninstall failed: $($uninstall.ExitCode)" }
+          if (Test-Path "$env:ProgramFiles/ClickCraft/clickcraft.exe") { throw "Executable remains after uninstall" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
