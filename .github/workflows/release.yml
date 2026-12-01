@@ -149,7 +149,7 @@ jobs:
           cp ClickCraft_logo.png packaging/flatpak/source/
           cp packaging/linux/io.github.scorpionlegend.clickcraft.desktop \
             packaging/flatpak/source/
-          flatpak-builder --user --force-clean --repo=dist/flatpak-repo \
+          flatpak-builder --user --force-clean --default-branch=stable --repo=dist/flatpak-repo \
             dist/flatpak-build packaging/flatpak/manifest.json
           flatpak build-bundle dist/flatpak-repo \
             "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.flatpak" \
