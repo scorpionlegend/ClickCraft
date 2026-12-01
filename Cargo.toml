@@ -48,6 +48,7 @@ assets = [
 ]
 
 [package.metadata.generate-rpm]
+license = "LicenseRef-No-License-Declared"
 assets = [
     { source = "target/release/clickcraft", dest = "/usr/bin/clickcraft", mode = "755" },
     { source = "packaging/linux/io.github.scorpionlegend.clickcraft.desktop", dest = "/usr/share/applications/io.github.scorpionlegend.clickcraft.desktop", mode = "644" },

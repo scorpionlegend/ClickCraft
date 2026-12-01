@@ -298,7 +298,6 @@ fn install_package(package: &Path) -> Result<(), String> {
             Command::new("msiexec.exe")
                 .args(["/i"])
                 .arg(package)
-                .args(["REINSTALL=ALL", "REINSTALLMODE=vomus"])
                 .args(["/passive", "/norestart"])
                 .spawn()
                 .map_err(|error| format!("Could not start the Windows installer: {error}"))?;

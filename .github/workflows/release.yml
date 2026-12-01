@@ -1,6 +1,7 @@
 name: Release
 
 on:
+  workflow_dispatch:
   push:
     tags:
       - "v*"
@@ -8,23 +9,39 @@ on:
 permissions:
   contents: write
 
+env:
+  RELEASE_REF: ${{ github.event_name == 'workflow_dispatch' && 'ci-validation' || github.ref_name }}
+
 jobs:
   windows:
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install cargo-bundle
-        run: cargo install cargo-bundle --version 0.12.0 --locked
       - name: Build executable and MSI
         shell: pwsh
         run: |
-          cargo bundle --release --format msi
+          cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = cargo metadata --locked --no-deps --format-version 1
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $version = (($metadata | ConvertFrom-Json).packages | Where-Object name -eq clickcraft).version
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/clickcraft.exe "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.exe"
-          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
-          if (-not $msi) { throw "cargo-bundle did not produce an MSI" }
-          Copy-Item $msi.FullName "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.msi"
+          candle.exe -nologo -arch x64 "-dVersion=$version" -out target/release/clickcraft.wixobj packaging/windows/ClickCraft.wxs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          light.exe -nologo -out "dist/ClickCraft-$env:RELEASE_REF-windows-x86_64.msi" target/release/clickcraft.wixobj
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item target/release/clickcraft.exe "dist/ClickCraft-$env:RELEASE_REF-windows-x86_64.exe"
+      - name: Verify MSI installation
+        shell: pwsh
+        run: |
+          $msi = (Resolve-Path "dist/ClickCraft-$env:RELEASE_REF-windows-x86_64.msi").Path
+          $install = Start-Process msiexec.exe -ArgumentList "/i", "`"$msi`"", "/qn", "/norestart" -Wait -PassThru
+          if ($install.ExitCode -ne 0) { throw "MSI installation failed: $($install.ExitCode)" }
+          if (-not (Test-Path "$env:ProgramFiles/ClickCraft/clickcraft.exe")) { throw "Installed executable not found" }
+          $uninstall = Start-Process msiexec.exe -ArgumentList "/x", "`"$msi`"", "/qn", "/norestart" -Wait -PassThru
+          if ($uninstall.ExitCode -ne 0) { throw "MSI uninstall failed: $($uninstall.ExitCode)" }
+          if (Test-Path "$env:ProgramFiles/ClickCraft/clickcraft.exe") { throw "Executable remains after uninstall" }
       - uses: actions/upload-artifact@v4
         with:
           name: windows
@@ -63,17 +80,18 @@ jobs:
           cp -R "$APP" dist/staging/
           cp -R "$APP" dist/pkgroot/Applications/
           ln -s /Applications dist/staging/Applications
+          VERSION=$(cargo metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "clickcraft"))')
           pkgbuild \
             --root dist/pkgroot \
             --install-location / \
             --identifier io.github.scorpionlegend.clickcraft \
-            --version "${GITHUB_REF_NAME#v}" \
-            "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.pkg"
-          cp "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.pkg" dist/staging/
+            --version "$VERSION" \
+            "dist/ClickCraft-${RELEASE_REF}-macos-${ARCH}.pkg"
+          cp "dist/ClickCraft-${RELEASE_REF}-macos-${ARCH}.pkg" dist/staging/
           hdiutil create -volname ClickCraft \
             -srcfolder dist/staging \
             -ov -format UDZO \
-            "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.dmg"
+            "dist/ClickCraft-${RELEASE_REF}-macos-${ARCH}.dmg"
       - uses: actions/upload-artifact@v4
         with:
           name: macos-${{ matrix.arch }}
@@ -107,15 +125,18 @@ jobs:
           cargo bundle --release --format appimage --binary-path target/release/clickcraft
           cargo generate-rpm
           mkdir -p dist
-          cp target/release/clickcraft "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64"
-          tar -czf "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+          cp target/release/clickcraft "dist/ClickCraft-${RELEASE_REF}-linux-x86_64"
+          tar -czf "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.tar.gz" \
             -C target/release clickcraft
           DEB=$(find target -type f -path '*/debian/*.deb' -print -quit)
           APPIMAGE=$(find target/release/bundle -type f -iname '*.appimage' -print -quit)
           RPM=$(find target/generate-rpm -type f -name '*.rpm' -print -quit)
-          test -n "$DEB" && cp "$DEB" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.deb"
-          test -n "$APPIMAGE" && cp "$APPIMAGE" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
-          test -n "$RPM" && cp "$RPM" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.rpm"
+          test -n "$DEB"
+          test -n "$APPIMAGE"
+          test -n "$RPM"
+          cp "$DEB" "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.deb"
+          cp "$APPIMAGE" "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.AppImage"
+          cp "$RPM" "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.rpm"
       - name: Build Flatpak bundle
         run: |
           sudo apt-get install --yes flatpak flatpak-builder
@@ -131,7 +152,7 @@ jobs:
           flatpak-builder --user --force-clean --repo=dist/flatpak-repo \
             dist/flatpak-build packaging/flatpak/manifest.json
           flatpak build-bundle dist/flatpak-repo \
-            "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.flatpak" \
+            "dist/ClickCraft-${RELEASE_REF}-linux-x86_64.flatpak" \
             io.github.scorpionlegend.clickcraft stable \
             --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
       - uses: actions/upload-artifact@v4
@@ -141,6 +162,7 @@ jobs:
           if-no-files-found: error
 
   publish:
+    if: github.event_name == 'push'
     needs: [windows, macos, linux]
     runs-on: ubuntu-latest
     steps:

@@ -22,6 +22,8 @@ The [GitHub Releases](https://github.com/scorpionlegend/ClickCraft/releases) pag
 
 The Windows and macOS downloads are currently unsigned; Windows may show a SmartScreen warning, and macOS may warn that the app is not notarized. Trusted macOS distribution requires an Apple Developer ID signing certificate and notarization.
 
+The Release workflow can also be run manually to test packaging without publishing a release. The RPM metadata records that no project license has been declared.
+
 ## Updates
 
 In the app, enable **Automatically install updates when idle** to check for the latest GitHub release at startup and install it when the app is idle and has no unsaved recording. You can also use **Check now** and install an available update directly in the app. Updates are downloaded from the project's GitHub Releases and verified against `SHA256SUMS.txt`; the app does not open a download page. Native installers may request administrator approval. Automatic updates are off by default.
