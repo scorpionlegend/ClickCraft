@@ -18,6 +18,8 @@ use eframe::egui::{self, Color32, RichText};
 use engine::{Message, Mode, State};
 use macro_file::MacroFile;
 
+const SETTINGS_ICON: &str = "⚙";
+
 enum UpdateMessage {
     Checked(Result<Option<updater::AvailableUpdate>, String>),
     InstallStarted(Result<(), String>),
@@ -466,12 +468,28 @@ impl eframe::App for ClickCraft {
                     ui.label("Record once. Play it back whenever you need.");
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if self.available_update.is_some() {
+                    let tooltip = if self.available_update.is_some() {
                         "Settings (update available)"
                     } else {
                         "Settings"
                     };
-                    if ui.button(label).clicked() {
+                    let response = ui
+                        .add(
+                            egui::Button::new(RichText::new(SETTINGS_ICON).size(22.0))
+                                .min_size(egui::vec2(34.0, 34.0)),
+                        )
+                        .on_hover_text(tooltip);
+                    response.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), tooltip)
+                    });
+                    if self.available_update.is_some() {
+                        ui.painter().circle_filled(
+                            response.rect.right_top() + egui::vec2(-4.0, 4.0),
+                            3.0,
+                            ui.visuals().hyperlink_color,
+                        );
+                    }
+                    if response.clicked() {
                         self.settings_open = true;
                     }
                 });
@@ -627,6 +645,17 @@ fn main() -> eframe::Result {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_icon_is_available_in_default_font() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            assert!(ctx.fonts(|fonts| fonts.has_glyph(
+                &egui::FontId::proportional(22.0),
+                SETTINGS_ICON.chars().next().unwrap()
+            )));
+        });
+    }
 
     #[test]
     fn settings_window_only_shows_update_controls_when_open() {
