@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=ClickCraft
+Comment=Record and replay mouse and keyboard macros
+Exec=clickcraft
+Icon=io.github.scorpionlegend.clickcraft
+Terminal=false
+Type=Application
+Categories=Utility;Accessibility;
+StartupWMClass=ClickCraft

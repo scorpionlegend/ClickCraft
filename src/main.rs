@@ -1,5 +1,6 @@
 mod engine;
 mod macro_file;
+mod updater;
 
 use std::{
     fs,
@@ -9,12 +10,18 @@ use std::{
         mpsc::{self, Receiver, Sender},
         Arc, Mutex,
     },
+    thread,
     time::Duration,
 };
 
 use eframe::egui::{self, Color32, RichText};
 use engine::{Message, Mode, State};
 use macro_file::MacroFile;
+
+enum UpdateMessage {
+    Checked(Result<Option<updater::AvailableUpdate>, String>),
+    InstallStarted(Result<(), String>),
+}
 
 struct ClickCraft {
     logo: egui::TextureHandle,
@@ -28,6 +35,12 @@ struct ClickCraft {
     delay: u32,
     listener_failed: bool,
     close_after_playback: bool,
+    auto_updates: bool,
+    update_status: String,
+    available_update: Option<updater::AvailableUpdate>,
+    update_tx: Sender<UpdateMessage>,
+    update_rx: Receiver<UpdateMessage>,
+    auto_install_pending: bool,
 }
 
 struct HotkeyPause {
@@ -69,13 +82,25 @@ impl ClickCraft {
         let state = Arc::new(Mutex::new(State::default()));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
         engine::start_listener(
             state.clone(),
             cancel.clone(),
             tx.clone(),
             cc.egui_ctx.clone(),
         );
-        Self {
+        let (auto_updates, update_status) = match updater::load_settings() {
+            Ok(settings) => (
+                settings.auto_updates,
+                if settings.auto_updates {
+                    "Automatic updates are enabled.".to_owned()
+                } else {
+                    "Automatic updates are disabled.".to_owned()
+                },
+            ),
+            Err(error) => (false, error),
+        };
+        let mut app = Self {
             logo,
             state,
             cancel,
@@ -87,7 +112,17 @@ impl ClickCraft {
             delay: 3,
             listener_failed: false,
             close_after_playback: false,
+            auto_updates,
+            update_status,
+            available_update: None,
+            update_tx,
+            update_rx,
+            auto_install_pending: false,
+        };
+        if app.auto_updates {
+            app.check_for_updates(&cc.egui_ctx);
         }
+        app
     }
 
     fn set_message(&self, message: impl Into<String>) {
@@ -236,11 +271,83 @@ impl ClickCraft {
             }
         }
     }
+
+    fn check_for_updates(&mut self, ctx: &egui::Context) {
+        if self.update_status == "Checking for updates…"
+            || self.update_status.starts_with("Downloading update")
+        {
+            return;
+        }
+        self.available_update = None;
+        self.update_status = "Checking for updates…".into();
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::Checked(updater::check_for_update()));
+            ctx.request_repaint();
+        });
+    }
+
+    fn install_update(&mut self, update: updater::AvailableUpdate, ctx: &egui::Context) {
+        self.available_update = None;
+        self.auto_install_pending = false;
+        self.update_status = format!("Downloading update v{}…", update.version);
+        let tx = self.update_tx.clone();
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let _ = tx.send(UpdateMessage::InstallStarted(
+                updater::download_and_install(&update),
+            ));
+            ctx.request_repaint();
+        });
+    }
+
+    fn process_update_messages(&mut self, ctx: &egui::Context) {
+        while let Ok(message) = self.update_rx.try_recv() {
+            match message {
+                UpdateMessage::Checked(Ok(Some(update))) => {
+                    self.update_status = format!("Update v{} is available.", update.version);
+                    self.available_update = Some(update.clone());
+                    self.auto_install_pending = self.auto_updates;
+                }
+                UpdateMessage::Checked(Ok(None)) => {
+                    self.available_update = None;
+                    self.auto_install_pending = false;
+                    self.update_status =
+                        format!("ClickCraft v{} is up to date.", env!("CARGO_PKG_VERSION"));
+                }
+                UpdateMessage::Checked(Err(error)) => {
+                    self.available_update = None;
+                    self.auto_install_pending = false;
+                    self.update_status = error;
+                }
+                UpdateMessage::InstallStarted(Ok(())) => {
+                    self.update_status =
+                        "The installer has started. ClickCraft will close now.".into();
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                UpdateMessage::InstallStarted(Err(error)) => {
+                    self.update_status = format!("Could not install update: {error}");
+                }
+            }
+        }
+        if self.auto_install_pending {
+            let state = self.state.lock().expect("state lock poisoned");
+            let can_install = state.mode == Mode::Idle && !state.dirty;
+            drop(state);
+            if can_install {
+                if let Some(update) = self.available_update.clone() {
+                    self.install_update(update, ctx);
+                }
+            }
+        }
+    }
 }
 
 impl eframe::App for ClickCraft {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.process_messages(ctx);
+        self.process_update_messages(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
             let mode = self.state.lock().expect("state lock poisoned").mode;
             if mode == Mode::Playing {
@@ -388,6 +495,55 @@ impl eframe::App for ClickCraft {
                     "Global input is unavailable. Restart after correcting the issue.",
                 );
             }
+            ui.separator();
+            ui.horizontal(|ui| {
+                let previous = self.auto_updates;
+                if ui
+                    .checkbox(
+                        &mut self.auto_updates,
+                        "Automatically install updates when idle",
+                    )
+                    .changed()
+                {
+                    let settings = updater::Settings {
+                        auto_updates: self.auto_updates,
+                    };
+                    match updater::save_settings(&settings) {
+                        Ok(()) if self.auto_updates => self.check_for_updates(ctx),
+                        Ok(()) => {
+                            self.auto_install_pending = false;
+                            self.update_status = "Automatic updates are disabled.".into();
+                        }
+                        Err(error) => {
+                            self.auto_updates = previous;
+                            self.update_status = error;
+                        }
+                    }
+                }
+                if ui
+                    .add_enabled(
+                        !self.update_status.starts_with("Checking for updates")
+                            && !self.update_status.starts_with("Downloading update"),
+                        egui::Button::new("Check now"),
+                    )
+                    .clicked()
+                {
+                    self.check_for_updates(ctx);
+                }
+                if let Some(update) = self.available_update.clone() {
+                    if ui
+                        .add_enabled(
+                            mode == Mode::Idle && !dirty,
+                            egui::Button::new(format!("Install v{}", update.version)),
+                        )
+                        .clicked()
+                    {
+                        self.install_update(update, ctx);
+                    }
+                }
+            });
+            ui.small(&self.update_status);
+            ui.small("Automatic updates may close the app and request administrator approval.");
         });
     }
 }
@@ -397,8 +553,8 @@ fn main() -> eframe::Result {
         .expect("ClickCraft logo must be a valid PNG");
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([650.0, 310.0])
-            .with_min_inner_size([580.0, 280.0])
+            .with_inner_size([700.0, 390.0])
+            .with_min_inner_size([620.0, 360.0])
             .with_icon(icon.clone()),
         ..Default::default()
     };

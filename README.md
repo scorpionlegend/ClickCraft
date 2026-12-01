@@ -12,6 +12,20 @@ cargo run --release
 
 The executable is produced in `target/release` (`clickcraft.exe` on Windows). Build on the operating system you intend to run it on.
 
+## Releases
+
+The [GitHub Releases](https://github.com/scorpionlegend/ClickCraft/releases) page publishes:
+
+- **Windows x86-64:** standalone `.exe` and `.msi` installer.
+- **macOS:** separate Intel and Apple silicon `.dmg` images and `.pkg` installers. The DMG includes the app, an Applications shortcut, and the installer package.
+- **Linux x86-64:** standalone executable, `.tar.gz`, AppImage, Debian `.deb`, RPM `.rpm`, and Flatpak bundle.
+
+The Windows and macOS downloads are currently unsigned; Windows may show a SmartScreen warning, and macOS may warn that the app is not notarized. Trusted macOS distribution requires an Apple Developer ID signing certificate and notarization.
+
+## Updates
+
+In the app, enable **Automatically install updates when idle** to check for the latest GitHub release at startup and install it when the app is idle and has no unsaved recording. You can also use **Check now** and install an available update directly in the app. Updates are downloaded from the project's GitHub Releases and verified against `SHA256SUMS.txt`; the app does not open a download page. Native installers may request administrator approval. Automatic updates are off by default.
+
 ### Platform requirements
 
 - **Windows:** Run in an interactive desktop session. Windows may block input into applications running at a higher privilege level; use an appropriate matching privilege level.

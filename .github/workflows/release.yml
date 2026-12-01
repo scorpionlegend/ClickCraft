@@ -1,0 +1,159 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --version 0.12.0 --locked
+      - name: Build executable and MSI
+        shell: pwsh
+        run: |
+          cargo bundle --release --format msi
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item target/release/clickcraft.exe "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.exe"
+          $msi = Get-ChildItem target/release/bundle/msi/*.msi | Select-Object -First 1
+          if (-not $msi) { throw "cargo-bundle did not produce an MSI" }
+          Copy-Item $msi.FullName "dist/ClickCraft-${{ github.ref_name }}-windows-x86_64.msi"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*
+          if-no-files-found: error
+
+  macos:
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: intel
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: apple-silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - name: Install cargo-bundle
+        run: cargo install cargo-bundle --version 0.12.0 --locked
+      - name: Build app and DMG
+        env:
+          TARGET: ${{ matrix.target }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          cargo bundle --release --format osx --target "$TARGET"
+          APP="target/$TARGET/release/bundle/osx/ClickCraft.app"
+          test -d "$APP"
+          mkdir -p dist/staging
+          mkdir -p dist/pkgroot/Applications
+          cp -R "$APP" dist/staging/
+          cp -R "$APP" dist/pkgroot/Applications/
+          ln -s /Applications dist/staging/Applications
+          pkgbuild \
+            --root dist/pkgroot \
+            --install-location / \
+            --identifier io.github.scorpionlegend.clickcraft \
+            --version "${GITHUB_REF_NAME#v}" \
+            "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.pkg"
+          cp "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.pkg" dist/staging/
+          hdiutil create -volname ClickCraft \
+            -srcfolder dist/staging \
+            -ov -format UDZO \
+            "dist/ClickCraft-${GITHUB_REF_NAME}-macos-${ARCH}.dmg"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/ClickCraft-*
+          if-no-files-found: error
+
+  linux:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes \
+            libgl1-mesa-dev libwayland-dev libx11-dev libx11-xcb-dev \
+            libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxcb-xinerama0-dev libxcb-xinput-dev libxcb-xkb-dev \
+            libxcursor-dev libxi-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libxtst-dev
+      - name: Build and test
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+      - name: Build Debian, AppImage, and RPM packages
+        run: |
+          cargo install cargo-bundle --version 0.12.0 --locked
+          cargo install cargo-deb --version 3.8.0 --locked
+          cargo install cargo-generate-rpm --version 0.21.0 --locked
+          cargo deb --no-build
+          cargo bundle --release --format appimage --binary-path target/release/clickcraft
+          cargo generate-rpm
+          mkdir -p dist
+          cp target/release/clickcraft "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64"
+          tar -czf "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.tar.gz" \
+            -C target/release clickcraft
+          DEB=$(find target -type f -path '*/debian/*.deb' -print -quit)
+          APPIMAGE=$(find target/release/bundle -type f -iname '*.appimage' -print -quit)
+          RPM=$(find target/generate-rpm -type f -name '*.rpm' -print -quit)
+          test -n "$DEB" && cp "$DEB" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.deb"
+          test -n "$APPIMAGE" && cp "$APPIMAGE" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.AppImage"
+          test -n "$RPM" && cp "$RPM" "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.rpm"
+      - name: Build Flatpak bundle
+        run: |
+          sudo apt-get install --yes flatpak flatpak-builder
+          flatpak remote-add --user --if-not-exists flathub \
+            https://flathub.org/repo/flathub.flatpakrepo
+          flatpak install --user --noninteractive --assumeyes flathub \
+            org.freedesktop.Platform//25.08 org.freedesktop.Sdk//25.08
+          mkdir -p packaging/flatpak/source
+          cp target/release/clickcraft packaging/flatpak/source/
+          cp ClickCraft_logo.png packaging/flatpak/source/
+          cp packaging/linux/io.github.scorpionlegend.clickcraft.desktop \
+            packaging/flatpak/source/
+          flatpak-builder --user --force-clean --repo=dist/flatpak-repo \
+            dist/flatpak-build packaging/flatpak/manifest.json
+          flatpak build-bundle dist/flatpak-repo \
+            "dist/ClickCraft-${GITHUB_REF_NAME}-linux-x86_64.flatpak" \
+            io.github.scorpionlegend.clickcraft stable \
+            --runtime-repo=https://flathub.org/repo/flathub.flatpakrepo
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/ClickCraft-*
+          if-no-files-found: error
+
+  publish:
+    needs: [windows, macos, linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Generate checksums
+        run: |
+          cd dist
+          sha256sum ClickCraft-* > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          name: ClickCraft ${{ github.ref_name }}
+          generate_release_notes: true
+          files: dist/*

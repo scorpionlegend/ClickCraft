@@ -1,2 +1,3 @@
 /target
 *.clickcraft
+/packaging/flatpak/source/
