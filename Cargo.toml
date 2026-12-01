@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 description = "Cross-platform Rust desktop app for recording and replaying mouse and keyboard macros"
 repository = "https://github.com/scorpionlegend/ClickCraft"
+license = "MIT"
 
 [dependencies]
 device_query = "4"
