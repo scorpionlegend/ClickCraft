@@ -165,9 +165,7 @@ pub fn start_listener(
             return;
         }
         let Some(device) = DeviceState::checked_new() else {
-            let _ = tx.send(Message::ListenerFailed(
-                "Could not access input devices. Check Accessibility permissions or the X11 display.".into(),
-            ));
+            let _ = tx.send(Message::ListenerFailed(device_access_error().into()));
             ctx.request_repaint();
             return;
         };
@@ -190,13 +188,27 @@ pub fn start_listener(
         });
         let message = match result {
             Ok(()) => "Input listener stopped unexpectedly.".to_owned(),
-            Err(error) => format!(
-                "Input listener failed: {error:?}. Check system permissions and display support."
-            ),
+            Err(error) => listener_error(&error),
         };
         let _ = tx.send(Message::ListenerFailed(message));
         ctx.request_repaint();
     });
+}
+
+fn device_access_error() -> &'static str {
+    #[cfg(target_os = "macos")]
+    return "Accessibility access is required. Enable ClickCraft (or its launching terminal) in Privacy & Security > Accessibility, then restart ClickCraft.";
+    #[cfg(target_os = "linux")]
+    return "Could not connect to the X11 display. Sign in to an X11 session and restart ClickCraft.";
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    "Could not access input devices. Check system permissions and restart ClickCraft."
+}
+
+fn listener_error(error: &rdev::ListenError) -> String {
+    #[cfg(target_os = "macos")]
+    return format!("Input listener failed: {error:?}. Check Accessibility and Input Monitoring permissions, then restart ClickCraft.");
+    #[cfg(not(target_os = "macos"))]
+    format!("Input listener failed: {error:?}. Check system permissions and display support.")
 }
 
 pub fn start_playback(

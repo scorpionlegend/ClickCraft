@@ -35,6 +35,7 @@ struct ClickCraft {
     delay: u32,
     listener_failed: bool,
     close_after_playback: bool,
+    settings_open: bool,
     auto_updates: bool,
     update_status: String,
     available_update: Option<updater::AvailableUpdate>,
@@ -112,6 +113,7 @@ impl ClickCraft {
             delay: 3,
             listener_failed: false,
             close_after_playback: false,
+            settings_open: false,
             auto_updates,
             update_status,
             available_update: None,
@@ -284,7 +286,7 @@ impl ClickCraft {
         let ctx = ctx.clone();
         thread::spawn(move || {
             let _ = tx.send(UpdateMessage::Checked(updater::check_for_update()));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -298,7 +300,7 @@ impl ClickCraft {
             let _ = tx.send(UpdateMessage::InstallStarted(
                 updater::download_and_install(&update),
             ));
-            ctx.request_repaint();
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         });
     }
 
@@ -342,6 +344,92 @@ impl ClickCraft {
             }
         }
     }
+
+    fn update_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Updates");
+        let previous = self.auto_updates;
+        if ui
+            .checkbox(
+                &mut self.auto_updates,
+                "Automatically install updates when idle",
+            )
+            .changed()
+        {
+            let settings = updater::Settings {
+                auto_updates: self.auto_updates,
+            };
+            match updater::save_settings(&settings) {
+                Ok(()) if self.auto_updates => self.check_for_updates(ctx),
+                Ok(()) => {
+                    self.auto_install_pending = false;
+                    self.update_status = "Automatic updates are disabled.".into();
+                }
+                Err(error) => {
+                    self.auto_updates = previous;
+                    self.update_status = error;
+                }
+            }
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .add_enabled(
+                    !self.update_status.starts_with("Checking for updates")
+                        && !self.update_status.starts_with("Downloading update"),
+                    egui::Button::new("Check now"),
+                )
+                .clicked()
+            {
+                self.check_for_updates(ctx);
+            }
+            if let Some(update) = self.available_update.clone() {
+                let state = self.state.lock().expect("state lock poisoned");
+                let can_install = state.mode == Mode::Idle && !state.dirty;
+                drop(state);
+                if ui
+                    .add_enabled(
+                        can_install,
+                        egui::Button::new(format!("Install v{}", update.version)),
+                    )
+                    .clicked()
+                {
+                    self.install_update(update, ctx);
+                }
+            }
+        });
+        ui.label(&self.update_status);
+        ui.small("Automatic updates may close the app and request administrator approval.");
+    }
+
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        if !self.settings_open {
+            return;
+        }
+        let mut open = true;
+        ctx.show_viewport_immediate(
+            egui::ViewportId::from_hash_of("settings"),
+            egui::ViewportBuilder::default()
+                .with_title("ClickCraft Settings")
+                .with_inner_size([430.0, 180.0])
+                .with_min_inner_size([350.0, 160.0]),
+            |child_ctx, class| {
+                if class == egui::ViewportClass::Embedded {
+                    egui::Window::new("Settings")
+                        .open(&mut open)
+                        .show(child_ctx, |ui| {
+                            self.update_settings_ui(ui, ctx);
+                        });
+                } else {
+                    egui::CentralPanel::default().show(child_ctx, |ui| {
+                        self.update_settings_ui(ui, ctx);
+                    });
+                    if child_ctx.input(|input| input.viewport().close_requested()) {
+                        open = false;
+                    }
+                }
+            },
+        );
+        self.settings_open = open;
+    }
 }
 
 impl eframe::App for ClickCraft {
@@ -376,6 +464,16 @@ impl eframe::App for ClickCraft {
                 ui.vertical(|ui| {
                     ui.heading(RichText::new("ClickCraft").size(30.0).strong());
                     ui.label("Record once. Play it back whenever you need.");
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if self.available_update.is_some() {
+                        "Settings (update available)"
+                    } else {
+                        "Settings"
+                    };
+                    if ui.button(label).clicked() {
+                        self.settings_open = true;
+                    }
                 });
             });
             ui.add_space(12.0);
@@ -494,57 +592,18 @@ impl eframe::App for ClickCraft {
                     Color32::LIGHT_RED,
                     "Global input is unavailable. Restart after correcting the issue.",
                 );
-            }
-            ui.separator();
-            ui.horizontal(|ui| {
-                let previous = self.auto_updates;
-                if ui
-                    .checkbox(
-                        &mut self.auto_updates,
-                        "Automatically install updates when idle",
-                    )
-                    .changed()
-                {
-                    let settings = updater::Settings {
-                        auto_updates: self.auto_updates,
-                    };
-                    match updater::save_settings(&settings) {
-                        Ok(()) if self.auto_updates => self.check_for_updates(ctx),
-                        Ok(()) => {
-                            self.auto_install_pending = false;
-                            self.update_status = "Automatic updates are disabled.".into();
-                        }
-                        Err(error) => {
-                            self.auto_updates = previous;
-                            self.update_status = error;
-                        }
-                    }
-                }
-                if ui
-                    .add_enabled(
-                        !self.update_status.starts_with("Checking for updates")
-                            && !self.update_status.starts_with("Downloading update"),
-                        egui::Button::new("Check now"),
-                    )
-                    .clicked()
-                {
-                    self.check_for_updates(ctx);
-                }
-                if let Some(update) = self.available_update.clone() {
-                    if ui
-                        .add_enabled(
-                            mode == Mode::Idle && !dirty,
-                            egui::Button::new(format!("Install v{}", update.version)),
-                        )
-                        .clicked()
+                #[cfg(target_os = "macos")]
+                if ui.button("Open Accessibility Settings").clicked() {
+                    if let Err(error) = std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                        .spawn()
                     {
-                        self.install_update(update, ctx);
+                        self.set_message(format!("Could not open Accessibility settings: {error}"));
                     }
                 }
-            });
-            ui.small(&self.update_status);
-            ui.small("Automatic updates may close the app and request administrator approval.");
+            }
         });
+        self.show_settings(ctx);
     }
 }
 
@@ -563,4 +622,61 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| Ok(Box::new(ClickCraft::new(cc, &icon)))),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn settings_window_only_shows_update_controls_when_open() {
+        let ctx = egui::Context::default();
+        let logo = ctx.load_texture(
+            "test-logo",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            egui::TextureOptions::default(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        let mut app = ClickCraft {
+            logo,
+            state: Arc::new(Mutex::new(State::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+            path: None,
+            speed: 1.0,
+            repeats: 1,
+            delay: 3,
+            listener_failed: false,
+            close_after_playback: false,
+            settings_open: false,
+            auto_updates: false,
+            update_status: "Automatic updates are disabled.".into(),
+            available_update: None,
+            update_tx,
+            update_rx,
+            auto_install_pending: false,
+        };
+        let render = |app: &mut ClickCraft| {
+            ctx.run(egui::RawInput::default(), |ctx| app.show_settings(ctx))
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text.galley.job.text.clone()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert!(render(&mut app).is_empty());
+        app.settings_open = true;
+        let _ = render(&mut app);
+        let text = render(&mut app);
+        assert!(text.iter().any(|label| label == "Check now"));
+        assert!(text
+            .iter()
+            .any(|label| label == "Automatically install updates when idle"));
+        app.settings_open = false;
+        assert!(render(&mut app).is_empty());
+    }
 }

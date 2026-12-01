@@ -18,6 +18,8 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - name: Test
+        run: cargo test --locked
       - name: Build executable and MSI
         shell: pwsh
         run: |

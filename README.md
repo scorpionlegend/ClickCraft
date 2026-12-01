@@ -26,12 +26,12 @@ The Release workflow can also be run manually to test packaging without publishi
 
 ## Updates
 
-In the app, enable **Automatically install updates when idle** to check for the latest GitHub release at startup and install it when the app is idle and has no unsaved recording. You can also use **Check now** and install an available update directly in the app. Updates are downloaded from the project's GitHub Releases and verified against `SHA256SUMS.txt`; the app does not open a download page. Native installers may request administrator approval. Automatic updates are off by default.
+On Windows, macOS, and Linux, open **Settings** in the app and enable **Automatically install updates when idle** to check for the latest GitHub release at startup and install it when the app is idle and has no unsaved recording. You can also use **Check now** and install an available update directly in the app. Updates are downloaded from the project's GitHub Releases and verified against `SHA256SUMS.txt`; the app does not open a download page. Native installers may request administrator approval. Automatic updates are off by default.
 
 ### Platform requirements
 
 - **Windows:** Run in an interactive desktop session. Windows may block input into applications running at a higher privilege level; use an appropriate matching privilege level.
-- **macOS:** Grant the launching application (for example Terminal, or the ClickCraft app if packaged) access under **System Settings → Privacy & Security → Accessibility** and, if requested, **Input Monitoring**. Restart ClickCraft after changing permissions. Some secure input fields cannot be recorded.
+- **macOS:** Grant the launching application (for example Terminal, or the ClickCraft app if packaged) access under **System Settings → Privacy & Security → Accessibility** and, if requested, **Input Monitoring**. If the app reports that Accessibility access is required, use **Open Accessibility Settings** to open the relevant panel and enable ClickCraft; you may need to add the app with the plus button. Quit and restart ClickCraft after changing permissions. Some secure input fields cannot be recorded.
 - **Linux:** Use an **X11 session** with the XRecord and XTest extensions. Native Wayland global recording and playback are not supported; an XWayland window alone does not provide access to the whole Wayland desktop. Install X11 development libraries to build, for example on Debian/Ubuntu: `sudo apt install libx11-dev libxtst-dev libxi-dev libxkbcommon-dev libgl1-mesa-dev`.
 
 ## Use
