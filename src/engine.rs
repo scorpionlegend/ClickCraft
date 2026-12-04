@@ -214,7 +214,7 @@ fn listener_error(error: &rdev::ListenError) -> String {
 pub fn start_playback(
     macro_file: MacroFile,
     speed: f32,
-    repeats: u32,
+    repeats: Option<u32>,
     delay: Duration,
     cancel: Arc<AtomicBool>,
     tx: Sender<Message>,
@@ -250,7 +250,7 @@ fn wait_until(deadline: Instant, cancel: &AtomicBool) -> bool {
 fn play(
     events: &[TimedEvent],
     speed: f32,
-    repeats: u32,
+    repeats: Option<u32>,
     delay: Duration,
     cancel: &AtomicBool,
     mut simulate: impl FnMut(&EventType) -> Result<(), rdev::SimulateError>,
@@ -258,7 +258,11 @@ fn play(
     let mut keys = HashSet::<Key>::new();
     let mut buttons = HashSet::<Button>::new();
     let mut result = Ok(true);
-    'playback: for iteration in 0..repeats {
+    let mut iteration = 0_u32;
+    'playback: loop {
+        if repeats.is_some_and(|repeats| iteration >= repeats) {
+            break;
+        }
         let start = Instant::now()
             + if iteration == 0 {
                 delay
@@ -300,6 +304,7 @@ fn play(
             result = Err(error);
             break;
         }
+        iteration = iteration.saturating_add(1);
     }
     if let Err(error) = release_pressed(&mut keys, &mut buttons, &mut simulate) {
         result = Err(match result {
@@ -368,7 +373,7 @@ mod tests {
             },
         ];
         let mut sent = Vec::new();
-        let result = play(&events, 1.0, 1, Duration::ZERO, &cancel, |event| {
+        let result = play(&events, 1.0, Some(1), Duration::ZERO, &cancel, |event| {
             sent.push(*event);
             if sent.len() == 1 {
                 cancel.store(true, Ordering::SeqCst);
@@ -387,6 +392,43 @@ mod tests {
     }
 
     #[test]
+    fn finite_repeat_count_runs_each_iteration() {
+        let cancel = AtomicBool::new(false);
+        let events = vec![TimedEvent {
+            at_ms: 0,
+            event: EventType::MouseMove { x: 10.0, y: 20.0 },
+        }];
+        let mut sent = Vec::new();
+        let result = play(&events, 1.0, Some(3), Duration::ZERO, &cancel, |event| {
+            sent.push(*event);
+            Ok(())
+        })
+        .unwrap();
+        assert!(result);
+        assert_eq!(sent.len(), 3);
+    }
+
+    #[test]
+    fn continuous_repeat_runs_until_cancelled() {
+        let cancel = AtomicBool::new(false);
+        let events = vec![TimedEvent {
+            at_ms: 0,
+            event: EventType::MouseMove { x: 10.0, y: 20.0 },
+        }];
+        let mut sent = Vec::new();
+        let result = play(&events, 1.0, None, Duration::ZERO, &cancel, |event| {
+            sent.push(*event);
+            if sent.len() == 3 {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert!(!result);
+        assert_eq!(sent.len(), 3);
+    }
+
+    #[test]
     fn simulation_failure_releases_pressed_inputs() {
         let cancel = AtomicBool::new(false);
         let events = vec![
@@ -400,7 +442,7 @@ mod tests {
             },
         ];
         let mut sent = Vec::new();
-        let result = play(&events, 1.0, 1, Duration::ZERO, &cancel, |event| {
+        let result = play(&events, 1.0, Some(1), Duration::ZERO, &cancel, |event| {
             sent.push(*event);
             if *event == EventType::KeyPress(Key::KeyA) {
                 Err(rdev::SimulateError)

@@ -39,7 +39,7 @@ On Windows, macOS, and Linux, open **Settings** in the app and enable **Automati
 ## Use
 
 1. Press **F8** to start recording. Perform the actions you want to repeat, then press **F8** again to stop. F8 and F9 are reserved and are not recorded. The Record button also works, but clicks made on ClickCraft while recording are included in the macro.
-2. Select playback speed, repeat count, and start delay. Press **F9** or Play, then switch to the intended application before the delay ends. Press **F9** or Stop playback to cancel. The start delay applies only before the first repetition.
+2. Select playback speed, repeat mode, and start delay. Repeat mode offers preset counts, a custom count, or continuous playback. Press **F9** or Play, then switch to the intended application before the delay ends. Press **F9** or Stop playback to cancel. The start delay applies only before the first repetition.
 3. Use **Save** and **Open** to store and reload `.clickcraft` JSON files. Save a recording before starting another, or discard it with Clear.
 
 Macros use absolute screen coordinates and physical key positions. Use the same display arrangement, scaling, and keyboard layout when replaying. Playback sends real input to the active desktop; review the target and use a start delay, especially with repeated playback. Cancelling playback attempts to release any keys or buttons it pressed. Recording may contain sensitive input; store macro files accordingly.

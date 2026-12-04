@@ -1,6 +1,6 @@
 [package]
 name = "clickcraft"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "Cross-platform Rust desktop app for recording and replaying mouse and keyboard macros"
 repository = "https://github.com/scorpionlegend/ClickCraft"

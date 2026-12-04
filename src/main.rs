@@ -20,6 +20,14 @@ use macro_file::MacroFile;
 
 const SETTINGS_ICON: &str = "⚙";
 
+fn repeat_label(repeats: Option<u32>) -> String {
+    match repeats {
+        Some(1) => "1× (no loop)".into(),
+        Some(count) => format!("{count}×"),
+        None => "Continuous".into(),
+    }
+}
+
 #[derive(Clone, Copy)]
 enum ToolbarIcon {
     Record,
@@ -133,7 +141,9 @@ struct ClickCraft {
     rx: Receiver<Message>,
     path: Option<PathBuf>,
     speed: f32,
-    repeats: u32,
+    repeats: Option<u32>,
+    custom_repeats: u32,
+    repeat_custom_open: bool,
     delay: u32,
     listener_failed: bool,
     close_after_playback: bool,
@@ -211,7 +221,9 @@ impl ClickCraft {
             rx,
             path: None,
             speed: 1.0,
-            repeats: 1,
+            repeats: Some(1),
+            custom_repeats: 1,
+            repeat_custom_open: false,
             delay: 3,
             listener_failed: false,
             close_after_playback: false,
@@ -346,6 +358,44 @@ impl ClickCraft {
             self.tx.clone(),
             ctx.clone(),
         );
+    }
+
+    fn show_repeat_dialog(&mut self, ctx: &egui::Context, enabled: bool) {
+        if !self.repeat_custom_open {
+            return;
+        }
+        let mut custom_repeats = self.custom_repeats;
+        let mut apply = false;
+        let mut close = false;
+        egui::Window::new("Custom repeats")
+            .open(&mut self.repeat_custom_open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.label("Number of times to play the recording:");
+                    ui.add(
+                        egui::DragValue::new(&mut custom_repeats)
+                            .range(1..=u32::MAX)
+                            .suffix("×"),
+                    );
+                    ui.horizontal(|ui| {
+                        if ui.button("Apply").clicked() {
+                            apply = true;
+                        }
+                        if ui.button("Cancel").clicked() {
+                            close = true;
+                        }
+                    });
+                });
+            });
+        if apply {
+            self.custom_repeats = custom_repeats;
+            self.repeats = Some(custom_repeats);
+            self.repeat_custom_open = false;
+        } else if close {
+            self.repeat_custom_open = false;
+        }
     }
 
     fn process_messages(&mut self, ctx: &egui::Context) {
@@ -657,8 +707,30 @@ impl eframe::App for ClickCraft {
                 ui.horizontal(|ui| {
                     ui.label("Speed");
                     ui.add(egui::Slider::new(&mut self.speed, 0.25..=4.0).suffix("×"));
-                    ui.label("Repeats");
-                    ui.add(egui::DragValue::new(&mut self.repeats).range(1..=10_000));
+                    ui.label("Repeat");
+                    egui::ComboBox::from_id_salt("repeat-mode")
+                        .selected_text(repeat_label(self.repeats))
+                        .show_ui(ui, |ui| {
+                            for (count, label) in [
+                                (1, "1× (no loop)"),
+                                (2, "2×"),
+                                (5, "5×"),
+                                (10, "10×"),
+                                (25, "25×"),
+                                (100, "100×"),
+                            ] {
+                                ui.selectable_value(&mut self.repeats, Some(count), label);
+                            }
+                            ui.separator();
+                            ui.selectable_value(&mut self.repeats, None, "Continuous");
+                            ui.separator();
+                            if ui.button("Custom...").clicked() {
+                                if let Some(repeats) = self.repeats {
+                                    self.custom_repeats = repeats;
+                                }
+                                self.repeat_custom_open = true;
+                            }
+                        });
                     ui.label("Start delay");
                     ui.add(
                         egui::DragValue::new(&mut self.delay)
@@ -689,6 +761,7 @@ impl eframe::App for ClickCraft {
                 }
             }
         });
+        self.show_repeat_dialog(ctx, mode == Mode::Idle);
         self.show_settings(ctx);
     }
 }
@@ -802,7 +875,9 @@ mod tests {
             rx,
             path: None,
             speed: 1.0,
-            repeats: 1,
+            repeats: Some(1),
+            custom_repeats: 1,
+            repeat_custom_open: false,
             delay: 3,
             listener_failed: false,
             close_after_playback: false,
