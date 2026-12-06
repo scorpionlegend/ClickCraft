@@ -15,7 +15,7 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, RichText};
-use engine::{Message, Mode, State};
+use engine::{Hotkey, Hotkeys, Message, Mode, State};
 use macro_file::MacroFile;
 
 const SETTINGS_ICON: &str = "⚙";
@@ -149,6 +149,8 @@ struct ClickCraft {
     close_after_playback: bool,
     settings_open: bool,
     auto_updates: bool,
+    hotkeys: Hotkeys,
+    hotkey_status: String,
     update_status: String,
     available_update: Option<updater::AvailableUpdate>,
     update_tx: Sender<UpdateMessage>,
@@ -192,7 +194,22 @@ impl ClickCraft {
             ),
             egui::TextureOptions::NEAREST,
         );
-        let state = Arc::new(Mutex::new(State::default()));
+        let (auto_updates, hotkeys, update_status) = match updater::load_settings() {
+            Ok(settings) => (
+                settings.auto_updates,
+                settings.hotkeys,
+                if settings.auto_updates {
+                    "Automatic updates are enabled.".to_owned()
+                } else {
+                    "Automatic updates are disabled.".to_owned()
+                },
+            ),
+            Err(error) => (false, Hotkeys::default(), error),
+        };
+        let mut initial_state = State::default();
+        initial_state.hotkeys = hotkeys;
+        initial_state.message = format!("Ready. Press {} to record.", hotkeys.record);
+        let state = Arc::new(Mutex::new(initial_state));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let (update_tx, update_rx) = mpsc::channel();
@@ -202,17 +219,6 @@ impl ClickCraft {
             tx.clone(),
             cc.egui_ctx.clone(),
         );
-        let (auto_updates, update_status) = match updater::load_settings() {
-            Ok(settings) => (
-                settings.auto_updates,
-                if settings.auto_updates {
-                    "Automatic updates are enabled.".to_owned()
-                } else {
-                    "Automatic updates are disabled.".to_owned()
-                },
-            ),
-            Err(error) => (false, error),
-        };
         let mut app = Self {
             logo,
             state,
@@ -229,6 +235,8 @@ impl ClickCraft {
             close_after_playback: false,
             settings_open: false,
             auto_updates,
+            hotkeys,
+            hotkey_status: String::new(),
             update_status,
             available_update: None,
             update_tx,
@@ -279,7 +287,7 @@ impl ClickCraft {
             }
             let bytes = fs::read(&path).map_err(|e| e.to_string())?;
             let file: MacroFile = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
-            file.validate()?;
+            file.validate_with_hotkeys(self.hotkeys)?;
             Ok(file)
         })();
         match result {
@@ -317,7 +325,7 @@ impl ClickCraft {
                 .clone(),
         );
         let result = file
-            .validate()
+            .validate_with_hotkeys(self.hotkeys)
             .and_then(|()| serde_json::to_vec_pretty(&file).map_err(|e| e.to_string()))
             .and_then(|bytes| fs::write(&path, bytes).map_err(|e| e.to_string()));
         match result {
@@ -341,13 +349,16 @@ impl ClickCraft {
             return;
         }
         let file = MacroFile::new(state.events.clone());
-        if let Err(error) = file.validate() {
+        if let Err(error) = file.validate_with_hotkeys(self.hotkeys) {
             state.message = format!("Cannot play macro: {error}");
             return;
         }
         self.cancel.store(false, Ordering::SeqCst);
         state.mode = Mode::Playing;
-        state.message = format!("Playing in {} seconds. Press F9 to stop.", self.delay);
+        state.message = format!(
+            "Playing in {} seconds. Press {} to stop.",
+            self.delay, self.hotkeys.playback
+        );
         drop(state);
         engine::start_playback(
             file,
@@ -498,6 +509,64 @@ impl ClickCraft {
     }
 
     fn update_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Hotkeys");
+        let can_change_hotkeys = self.state.lock().expect("state lock poisoned").mode == Mode::Idle;
+        let mut selected_hotkeys = self.hotkeys;
+        ui.add_enabled_ui(can_change_hotkeys, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Start / stop recording");
+                egui::ComboBox::from_id_salt("record-hotkey")
+                    .selected_text(format!("{:?}", selected_hotkeys.record))
+                    .show_ui(ui, |ui| {
+                        for hotkey in Hotkey::ALL {
+                            ui.add_enabled_ui(selected_hotkeys.playback != hotkey, |ui| {
+                                ui.selectable_value(
+                                    &mut selected_hotkeys.record,
+                                    hotkey,
+                                    format!("{hotkey:?}"),
+                                );
+                            });
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Play / stop playback");
+                egui::ComboBox::from_id_salt("playback-hotkey")
+                    .selected_text(format!("{:?}", selected_hotkeys.playback))
+                    .show_ui(ui, |ui| {
+                        for hotkey in Hotkey::ALL {
+                            ui.add_enabled_ui(selected_hotkeys.record != hotkey, |ui| {
+                                ui.selectable_value(
+                                    &mut selected_hotkeys.playback,
+                                    hotkey,
+                                    format!("{hotkey:?}"),
+                                );
+                            });
+                        }
+                    });
+            });
+        });
+        if !can_change_hotkeys {
+            ui.small("Stop recording or playback before changing hotkeys.");
+        }
+        if selected_hotkeys != self.hotkeys {
+            let settings = updater::Settings {
+                auto_updates: self.auto_updates,
+                hotkeys: selected_hotkeys,
+            };
+            match updater::save_settings(&settings) {
+                Ok(()) => {
+                    self.hotkeys = selected_hotkeys;
+                    self.state.lock().expect("state lock poisoned").hotkeys = selected_hotkeys;
+                    self.hotkey_status = "Hotkeys saved.".into();
+                }
+                Err(error) => {
+                    self.hotkey_status = format!("Could not save hotkeys: {error}");
+                }
+            }
+        }
+        ui.label(&self.hotkey_status);
+        ui.separator();
         ui.heading("Updates");
         let previous = self.auto_updates;
         if ui
@@ -509,6 +578,7 @@ impl ClickCraft {
         {
             let settings = updater::Settings {
                 auto_updates: self.auto_updates,
+                hotkeys: self.hotkeys,
             };
             match updater::save_settings(&settings) {
                 Ok(()) if self.auto_updates => self.check_for_updates(ctx),
@@ -561,8 +631,8 @@ impl ClickCraft {
             egui::ViewportId::from_hash_of("settings"),
             egui::ViewportBuilder::default()
                 .with_title("ClickCraft Settings")
-                .with_inner_size([430.0, 180.0])
-                .with_min_inner_size([350.0, 160.0]),
+                .with_inner_size([500.0, 340.0])
+                .with_min_inner_size([390.0, 300.0]),
             |child_ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new("Settings")
@@ -669,7 +739,11 @@ impl eframe::App for ClickCraft {
                     ui,
                     !self.listener_failed && mode != Mode::Playing,
                     if mode == Mode::Recording { "Stop" } else { "Record" },
-                    if mode == Mode::Recording { "Stop recording (F8)" } else { "Start recording (F8)" },
+                    &format!(
+                        "{} recording ({})",
+                        if mode == Mode::Recording { "Stop" } else { "Start" },
+                        self.hotkeys.record
+                    ),
                     if mode == Mode::Recording { ToolbarIcon::Stop } else { ToolbarIcon::Record },
                 ) {
                     self.state
@@ -679,10 +753,22 @@ impl eframe::App for ClickCraft {
                     self.path = None;
                 }
                 if mode == Mode::Playing {
-                    if toolbar_button(ui, true, "Stop", "Stop playback (F9)", ToolbarIcon::Stop) {
+                    if toolbar_button(
+                        ui,
+                        true,
+                        "Stop",
+                        &format!("Stop playback ({})", self.hotkeys.playback),
+                        ToolbarIcon::Stop,
+                    ) {
                         self.cancel.store(true, Ordering::SeqCst);
                     }
-                } else if toolbar_button(ui, mode == Mode::Idle && count > 0, "Play", "Play recording (F9)", ToolbarIcon::Play) {
+                } else if toolbar_button(
+                    ui,
+                    mode == Mode::Idle && count > 0,
+                    "Play",
+                    &format!("Play recording ({})", self.hotkeys.playback),
+                    ToolbarIcon::Play,
+                ) {
                     self.play(ctx);
                 }
                 if toolbar_button(ui, mode == Mode::Idle, "Open", "Open recording", ToolbarIcon::Open) {
@@ -743,8 +829,14 @@ impl eframe::App for ClickCraft {
             ui.separator();
             ui.label(RichText::new(message).strong());
             ui.add_space(8.0);
-            ui.label("F8  Start / stop recording     F9  Play / stop playback");
-            ui.small("Use F8 to stop recording without capturing clicks on ClickCraft.");
+            ui.label(format!(
+                "{}  Start / stop recording     {}  Play / stop playback",
+                self.hotkeys.record, self.hotkeys.playback
+            ));
+            ui.small(format!(
+                "Use {} to stop recording without capturing clicks on ClickCraft.",
+                self.hotkeys.record
+            ));
             if self.listener_failed {
                 ui.colored_label(
                     Color32::LIGHT_RED,
@@ -883,6 +975,8 @@ mod tests {
             close_after_playback: false,
             settings_open: false,
             auto_updates: false,
+            hotkeys: Hotkeys::default(),
+            hotkey_status: String::new(),
             update_status: "Automatic updates are disabled.".into(),
             available_update: None,
             update_tx,
@@ -903,6 +997,8 @@ mod tests {
         app.settings_open = true;
         let _ = render(&mut app);
         let text = render(&mut app);
+        assert!(text.iter().any(|label| label == "Start / stop recording"));
+        assert!(text.iter().any(|label| label == "Play / stop playback"));
         assert!(text.iter().any(|label| label == "Check now"));
         assert!(text
             .iter()

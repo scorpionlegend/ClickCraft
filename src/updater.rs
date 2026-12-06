@@ -10,6 +10,7 @@ use std::{
     time::Duration,
 };
 
+use crate::engine::Hotkeys;
 use directories::ProjectDirs;
 use semver::Version;
 use serde::Deserialize;
@@ -31,6 +32,7 @@ pub struct AvailableUpdate {
 #[serde(default)]
 pub struct Settings {
     pub auto_updates: bool,
+    pub hotkeys: Hotkeys,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -125,14 +127,23 @@ fn package_owns_file(program: &str, args: &[&str], path: &Path) -> bool {
 pub fn load_settings() -> Result<Settings, String> {
     let path = settings_path()?;
     match fs::read(&path) {
-        Ok(bytes) => serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Could not read update settings: {error}")),
+        Ok(bytes) => {
+            let settings: Settings = serde_json::from_slice(&bytes)
+                .map_err(|error| format!("Could not read settings: {error}"))?;
+            if !settings.hotkeys.is_valid() {
+                return Err("Recording and playback hotkeys must be different.".into());
+            }
+            Ok(settings)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Settings::default()),
-        Err(error) => Err(format!("Could not read update settings: {error}")),
+        Err(error) => Err(format!("Could not read settings: {error}")),
     }
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
+    if !settings.hotkeys.is_valid() {
+        return Err("Recording and playback hotkeys must be different.".into());
+    }
     let path = settings_path()?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -140,7 +151,7 @@ pub fn save_settings(settings: &Settings) -> Result<(), String> {
     }
     let bytes = serde_json::to_vec_pretty(settings)
         .map_err(|error| format!("Could not encode settings: {error}"))?;
-    fs::write(path, bytes).map_err(|error| format!("Could not save update settings: {error}"))
+    fs::write(path, bytes).map_err(|error| format!("Could not save settings: {error}"))
 }
 
 fn settings_path() -> Result<PathBuf, String> {
@@ -468,6 +479,7 @@ fn launch_replace_helper(source: &Path, destination: &Path) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::engine::{Hotkey, Hotkeys};
 
     #[test]
     fn parses_release_versions_with_or_without_prefix() {
@@ -486,6 +498,24 @@ mod tests {
     fn update_settings_default_to_disabled_when_unset() {
         let settings: Settings = serde_json::from_str("{}").unwrap();
         assert!(!settings.auto_updates);
+    }
+
+    #[test]
+    fn settings_keep_hotkeys_and_default_them_for_older_files() {
+        let older: Settings = serde_json::from_str(r#"{"auto_updates":true}"#).unwrap();
+        assert!(older.auto_updates);
+        assert_eq!(older.hotkeys, Hotkeys::default());
+
+        let settings = Settings {
+            auto_updates: false,
+            hotkeys: Hotkeys {
+                record: Hotkey::F6,
+                playback: Hotkey::F7,
+            },
+        };
+        let restored: Settings =
+            serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
+        assert_eq!(restored.hotkeys, settings.hotkeys);
     }
 
     #[test]

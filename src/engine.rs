@@ -11,8 +11,82 @@ use std::{
 
 use device_query::{DeviceQuery, DeviceState};
 use rdev::{Button, EventType, Key};
+use serde::{Deserialize, Serialize};
 
 use crate::macro_file::{MacroFile, TimedEvent};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Hotkey {
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    #[default]
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+}
+
+impl Hotkey {
+    pub const ALL: [Self; 12] = [
+        Self::F1,
+        Self::F2,
+        Self::F3,
+        Self::F4,
+        Self::F5,
+        Self::F6,
+        Self::F7,
+        Self::F8,
+        Self::F9,
+        Self::F10,
+        Self::F11,
+        Self::F12,
+    ];
+
+    pub fn key(self) -> Key {
+        match self {
+            Self::F1 => Key::F1,
+            Self::F2 => Key::F2,
+            Self::F3 => Key::F3,
+            Self::F4 => Key::F4,
+            Self::F5 => Key::F5,
+            Self::F6 => Key::F6,
+            Self::F7 => Key::F7,
+            Self::F8 => Key::F8,
+            Self::F9 => Key::F9,
+            Self::F10 => Key::F10,
+            Self::F11 => Key::F11,
+            Self::F12 => Key::F12,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hotkeys {
+    pub record: Hotkey,
+    pub playback: Hotkey,
+}
+
+impl Default for Hotkeys {
+    fn default() -> Self {
+        Self {
+            record: Hotkey::F8,
+            playback: Hotkey::F9,
+        }
+    }
+}
+
+impl Hotkeys {
+    pub fn is_valid(self) -> bool {
+        self.record != self.playback
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -27,9 +101,10 @@ pub struct State {
     pub message: String,
     pub dirty: bool,
     pub suspend_hotkeys: bool,
+    pub hotkeys: Hotkeys,
     started: Option<Instant>,
-    f8_down: bool,
-    f9_down: bool,
+    record_hotkey_down: bool,
+    playback_hotkey_down: bool,
 }
 
 impl Default for State {
@@ -40,9 +115,10 @@ impl Default for State {
             message: "Ready. Press F8 to record.".into(),
             dirty: false,
             suspend_hotkeys: false,
+            hotkeys: Hotkeys::default(),
             started: None,
-            f8_down: false,
-            f9_down: false,
+            record_hotkey_down: false,
+            playback_hotkey_down: false,
         }
     }
 }
@@ -60,7 +136,7 @@ impl State {
                 self.started = Some(Instant::now());
                 self.mode = Mode::Recording;
                 self.dirty = true;
-                self.message = "Recording... Press F8 to stop.".into();
+                self.message = format!("Recording... Press {} to stop.", self.hotkeys.record);
             }
             Mode::Recording => {
                 self.mode = Mode::Idle;
@@ -78,22 +154,22 @@ impl State {
         cancel: &AtomicBool,
     ) -> bool {
         match event {
-            EventType::KeyPress(Key::F8) => {
-                if !self.f8_down {
-                    self.f8_down = true;
+            EventType::KeyPress(key) if key == self.hotkeys.record.key() => {
+                if !self.record_hotkey_down {
+                    self.record_hotkey_down = true;
                     if !self.suspend_hotkeys {
                         self.toggle_recording();
                     }
                 }
                 return false;
             }
-            EventType::KeyRelease(Key::F8) => {
-                self.f8_down = false;
+            EventType::KeyRelease(key) if key == self.hotkeys.record.key() => {
+                self.record_hotkey_down = false;
                 return false;
             }
-            EventType::KeyPress(Key::F9) => {
-                if !self.f9_down {
-                    self.f9_down = true;
+            EventType::KeyPress(key) if key == self.hotkeys.playback.key() => {
+                if !self.playback_hotkey_down {
+                    self.playback_hotkey_down = true;
                     if self.suspend_hotkeys {
                         return false;
                     } else if self.mode == Mode::Playing {
@@ -104,12 +180,13 @@ impl State {
                 }
                 return false;
             }
-            EventType::KeyRelease(Key::F9) => {
-                self.f9_down = false;
+            EventType::KeyRelease(key) if key == self.hotkeys.playback.key() => {
+                self.playback_hotkey_down = false;
                 return false;
             }
             _ => {}
         }
+
         if self.mode == Mode::Recording {
             let at_ms = self
                 .started
@@ -138,6 +215,12 @@ impl State {
             }
         }
         false
+    }
+}
+
+impl std::fmt::Display for Hotkey {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(formatter, "{self:?}")
     }
 }
 
@@ -357,6 +440,32 @@ mod tests {
         assert_eq!(state.mode, Mode::Idle);
         assert_eq!(state.events.len(), 1);
         assert_eq!(state.events[0].event, EventType::KeyPress(Key::KeyA));
+    }
+
+    #[test]
+    fn configured_hotkeys_control_recording_and_playback() {
+        let hotkeys = Hotkeys {
+            record: Hotkey::F6,
+            playback: Hotkey::F7,
+        };
+        let mut state = State {
+            hotkeys,
+            ..State::default()
+        };
+        let cancel = AtomicBool::new(false);
+        state.on_event(EventType::KeyPress(Key::F6), None, &cancel);
+        state.on_event(EventType::KeyRelease(Key::F6), None, &cancel);
+        state.on_event(EventType::KeyPress(Key::KeyA), None, &cancel);
+        state.on_event(EventType::KeyPress(Key::F6), None, &cancel);
+        assert_eq!(state.mode, Mode::Idle);
+        assert_eq!(state.events.len(), 1);
+        assert_eq!(state.events[0].event, EventType::KeyPress(Key::KeyA));
+
+        assert!(state.on_event(EventType::KeyPress(Key::F7), None, &cancel));
+        state.mode = Mode::Playing;
+        state.on_event(EventType::KeyRelease(Key::F7), None, &cancel);
+        state.on_event(EventType::KeyPress(Key::F7), None, &cancel);
+        assert!(cancel.load(Ordering::SeqCst));
     }
 
     #[test]

@@ -1,5 +1,7 @@
-use rdev::{EventType, Key};
+use rdev::EventType;
 use serde::{Deserialize, Serialize};
+
+use crate::engine::Hotkeys;
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_EVENTS: usize = 1_000_000;
@@ -27,7 +29,7 @@ impl MacroFile {
         }
     }
 
-    pub fn validate(&self) -> Result<(), String> {
+    pub fn validate_with_hotkeys(&self, hotkeys: Hotkeys) -> Result<(), String> {
         if self.version != FORMAT_VERSION {
             return Err(format!("Unsupported macro version: {}", self.version));
         }
@@ -40,9 +42,12 @@ impl MacroFile {
                 return Err("Macro timestamps must be ordered and within 24 hours.".into());
             }
             match event.event {
-                EventType::KeyPress(Key::F8 | Key::F9)
-                | EventType::KeyRelease(Key::F8 | Key::F9) => {
-                    return Err("F8 and F9 are reserved for ClickCraft controls.".into());
+                EventType::KeyPress(key) | EventType::KeyRelease(key)
+                    if key == hotkeys.record.key() || key == hotkeys.playback.key() =>
+                {
+                    return Err(
+                        "The configured hotkeys are reserved for ClickCraft controls.".into(),
+                    );
                 }
                 EventType::MouseMove { x, y } if !x.is_finite() || !y.is_finite() => {
                     return Err("Macro contains an invalid mouse position.".into());
@@ -63,6 +68,7 @@ impl MacroFile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rdev::Key;
 
     #[test]
     fn macro_round_trip_preserves_events() {
@@ -82,7 +88,7 @@ mod tests {
         ]);
         let json = serde_json::to_string(&original).unwrap();
         let restored: MacroFile = serde_json::from_str(&json).unwrap();
-        restored.validate().unwrap();
+        restored.validate_with_hotkeys(Hotkeys::default()).unwrap();
         assert_eq!(restored.events[1].event, EventType::KeyPress(Key::KeyA));
         assert_eq!(restored.events[2].at_ms, 80);
     }
@@ -124,7 +130,21 @@ mod tests {
             }]),
         ];
         for case in cases {
-            assert!(case.validate().is_err());
+            assert!(case.validate_with_hotkeys(Hotkeys::default()).is_err());
         }
+    }
+
+    #[test]
+    fn rejects_configured_hotkeys_in_macros() {
+        let file = MacroFile::new(vec![TimedEvent {
+            at_ms: 0,
+            event: EventType::KeyPress(Key::F6),
+        }]);
+        let hotkeys = Hotkeys {
+            record: crate::engine::Hotkey::F6,
+            playback: crate::engine::Hotkey::F7,
+        };
+        assert!(file.validate_with_hotkeys(hotkeys).is_err());
+        assert!(file.validate_with_hotkeys(Hotkeys::default()).is_ok());
     }
 }
