@@ -11,82 +11,11 @@ use std::{
 
 use device_query::{DeviceQuery, DeviceState};
 use rdev::{Button, EventType, Key};
-use serde::{Deserialize, Serialize};
 
-use crate::macro_file::{MacroFile, TimedEvent};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub enum Hotkey {
-    F1,
-    F2,
-    F3,
-    F4,
-    F5,
-    F6,
-    F7,
-    #[default]
-    F8,
-    F9,
-    F10,
-    F11,
-    F12,
-}
-
-impl Hotkey {
-    pub const ALL: [Self; 12] = [
-        Self::F1,
-        Self::F2,
-        Self::F3,
-        Self::F4,
-        Self::F5,
-        Self::F6,
-        Self::F7,
-        Self::F8,
-        Self::F9,
-        Self::F10,
-        Self::F11,
-        Self::F12,
-    ];
-
-    pub fn key(self) -> Key {
-        match self {
-            Self::F1 => Key::F1,
-            Self::F2 => Key::F2,
-            Self::F3 => Key::F3,
-            Self::F4 => Key::F4,
-            Self::F5 => Key::F5,
-            Self::F6 => Key::F6,
-            Self::F7 => Key::F7,
-            Self::F8 => Key::F8,
-            Self::F9 => Key::F9,
-            Self::F10 => Key::F10,
-            Self::F11 => Key::F11,
-            Self::F12 => Key::F12,
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct Hotkeys {
-    pub record: Hotkey,
-    pub playback: Hotkey,
-}
-
-impl Default for Hotkeys {
-    fn default() -> Self {
-        Self {
-            record: Hotkey::F8,
-            playback: Hotkey::F9,
-        }
-    }
-}
-
-impl Hotkeys {
-    pub fn is_valid(self) -> bool {
-        self.record != self.playback
-    }
-}
+use crate::{
+    hotkey::{is_modifier, Hotkey, HotkeyTarget, Hotkeys, Modifiers},
+    macro_file::{MacroFile, TimedEvent},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
@@ -105,6 +34,9 @@ pub struct State {
     started: Option<Instant>,
     record_hotkey_down: bool,
     playback_hotkey_down: bool,
+    held: HashSet<Key>,
+    capture: Option<HotkeyTarget>,
+    captured: Option<(HotkeyTarget, Hotkey)>,
 }
 
 impl Default for State {
@@ -119,11 +51,42 @@ impl Default for State {
             started: None,
             record_hotkey_down: false,
             playback_hotkey_down: false,
+            held: HashSet::new(),
+            capture: None,
+            captured: None,
         }
     }
 }
 
 impl State {
+    pub fn start_capture(&mut self, target: HotkeyTarget) -> bool {
+        if self.mode != Mode::Idle {
+            return false;
+        }
+        self.capture = Some(target);
+        self.captured = None;
+        true
+    }
+
+    pub fn cancel_capture(&mut self) {
+        self.capture = None;
+        self.captured = None;
+    }
+
+    pub fn capturing(&self) -> Option<HotkeyTarget> {
+        self.capture
+    }
+
+    pub fn take_captured(&mut self) -> Option<(HotkeyTarget, Hotkey)> {
+        self.captured.take()
+    }
+
+    pub fn set_hotkeys(&mut self, hotkeys: Hotkeys) {
+        self.hotkeys = hotkeys;
+        self.record_hotkey_down = false;
+        self.playback_hotkey_down = false;
+    }
+
     pub fn toggle_recording(&mut self) {
         match self.mode {
             Mode::Idle => {
@@ -154,20 +117,58 @@ impl State {
         cancel: &AtomicBool,
     ) -> bool {
         match event {
-            EventType::KeyPress(key) if key == self.hotkeys.record.key() => {
+            EventType::KeyPress(key) if is_modifier(key) => {
+                self.held.insert(key);
+            }
+            EventType::KeyRelease(key) if is_modifier(key) => {
+                self.held.remove(&key);
+            }
+            _ => {}
+        }
+        let modifiers = Modifiers::from_keys(self.held.iter());
+
+        if let Some(target) = self.capture {
+            if let EventType::KeyPress(key) = event {
+                if !is_modifier(key) {
+                    if key == Key::Escape && modifiers.is_empty() {
+                        self.capture = None;
+                    } else {
+                        self.capture = None;
+                        self.captured = Some((target, Hotkey::new(key, modifiers)));
+                    }
+                }
+            }
+            return false;
+        }
+
+        match event {
+            EventType::KeyPress(key) if self.hotkeys.record.matches(key, modifiers) => {
                 if !self.record_hotkey_down {
                     self.record_hotkey_down = true;
                     if !self.suspend_hotkeys {
+                        let stopping = self.mode == Mode::Recording;
                         self.toggle_recording();
+                        if stopping {
+                            // Drop the modifiers pressed as part of the hotkey.
+                            while matches!(
+                                self.events.last(),
+                                Some(TimedEvent { event: EventType::KeyPress(k), .. })
+                                    if self.held.contains(k) && is_modifier(*k)
+                            ) {
+                                self.events.pop();
+                            }
+                        }
                     }
                 }
                 return false;
             }
-            EventType::KeyRelease(key) if key == self.hotkeys.record.key() => {
+            EventType::KeyRelease(key)
+                if self.record_hotkey_down && key == self.hotkeys.record.key =>
+            {
                 self.record_hotkey_down = false;
                 return false;
             }
-            EventType::KeyPress(key) if key == self.hotkeys.playback.key() => {
+            EventType::KeyPress(key) if self.hotkeys.playback.matches(key, modifiers) => {
                 if !self.playback_hotkey_down {
                     self.playback_hotkey_down = true;
                     if self.suspend_hotkeys {
@@ -180,7 +181,9 @@ impl State {
                 }
                 return false;
             }
-            EventType::KeyRelease(key) if key == self.hotkeys.playback.key() => {
+            EventType::KeyRelease(key)
+                if self.playback_hotkey_down && key == self.hotkeys.playback.key =>
+            {
                 self.playback_hotkey_down = false;
                 return false;
             }
@@ -215,12 +218,6 @@ impl State {
             }
         }
         false
-    }
-}
-
-impl std::fmt::Display for Hotkey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{self:?}")
     }
 }
 
@@ -445,8 +442,8 @@ mod tests {
     #[test]
     fn configured_hotkeys_control_recording_and_playback() {
         let hotkeys = Hotkeys {
-            record: Hotkey::F6,
-            playback: Hotkey::F7,
+            record: Hotkey::new(Key::F6, Modifiers::default()),
+            playback: Hotkey::new(Key::F7, Modifiers::default()),
         };
         let mut state = State {
             hotkeys,
@@ -594,5 +591,24 @@ mod tests {
         state.on_event(EventType::KeyPress(Key::F8), None, &cancel);
         assert!(!state.on_event(EventType::KeyPress(Key::F9), None, &cancel));
         assert_eq!(state.mode, Mode::Idle);
+    }
+
+    #[test]
+    fn capture_records_the_next_key_combination() {
+        let cancel = AtomicBool::new(false);
+        let mut state = State::default();
+        assert!(state.start_capture(HotkeyTarget::Record));
+        state.on_event(EventType::KeyPress(Key::ControlLeft), None, &cancel);
+        state.on_event(EventType::KeyPress(Key::KeyR), None, &cancel);
+        let (target, hotkey) = state.take_captured().unwrap();
+        assert_eq!(target, HotkeyTarget::Record);
+        assert_eq!(hotkey.key, Key::KeyR);
+        assert!(hotkey.modifiers.ctrl);
+        assert!(state.capturing().is_none());
+
+        state.start_capture(HotkeyTarget::Playback);
+        state.on_event(EventType::KeyRelease(Key::ControlLeft), None, &cancel);
+        state.on_event(EventType::KeyPress(Key::Escape), None, &cancel);
+        assert!(state.capturing().is_none() && state.take_captured().is_none());
     }
 }

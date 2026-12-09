@@ -10,7 +10,7 @@ use std::{
     time::Duration,
 };
 
-use crate::engine::Hotkeys;
+use crate::hotkey::Hotkeys;
 use directories::ProjectDirs;
 use semver::Version;
 use serde::Deserialize;
@@ -130,8 +130,8 @@ pub fn load_settings() -> Result<Settings, String> {
         Ok(bytes) => {
             let settings: Settings = serde_json::from_slice(&bytes)
                 .map_err(|error| format!("Could not read settings: {error}"))?;
-            if !settings.hotkeys.is_valid() {
-                return Err("Recording and playback hotkeys must be different.".into());
+            if let Err(error) = settings.hotkeys.validate() {
+                return Err(error);
             }
             Ok(settings)
         }
@@ -141,8 +141,8 @@ pub fn load_settings() -> Result<Settings, String> {
 }
 
 pub fn save_settings(settings: &Settings) -> Result<(), String> {
-    if !settings.hotkeys.is_valid() {
-        return Err("Recording and playback hotkeys must be different.".into());
+    if let Err(error) = settings.hotkeys.validate() {
+        return Err(error);
     }
     let path = settings_path()?;
     if let Some(parent) = path.parent() {
@@ -479,7 +479,8 @@ fn launch_replace_helper(source: &Path, destination: &Path) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::engine::{Hotkey, Hotkeys};
+    use crate::hotkey::{Hotkey, Hotkeys, Modifiers};
+    use rdev::Key;
 
     #[test]
     fn parses_release_versions_with_or_without_prefix() {
@@ -509,8 +510,8 @@ mod tests {
         let settings = Settings {
             auto_updates: false,
             hotkeys: Hotkeys {
-                record: Hotkey::F6,
-                playback: Hotkey::F7,
+                record: Hotkey::new(Key::F6, Modifiers::default()),
+                playback: Hotkey::new(Key::F7, Modifiers::default()),
             },
         };
         let restored: Settings =

@@ -1,4 +1,5 @@
 mod engine;
+mod hotkey;
 mod macro_file;
 mod updater;
 
@@ -15,7 +16,8 @@ use std::{
 };
 
 use eframe::egui::{self, Color32, RichText};
-use engine::{Hotkey, Hotkeys, Message, Mode, State};
+use engine::{Message, Mode, State};
+use hotkey::{Hotkey, HotkeyTarget, Hotkeys};
 use macro_file::MacroFile;
 
 const SETTINGS_ICON: &str = "⚙";
@@ -253,20 +255,31 @@ impl ClickCraft {
         self.state.lock().expect("state lock poisoned").message = message.into();
     }
 
-    fn confirm_discard(&self) -> bool {
+    // Only prompts while the recording is unsaved; returns false if the action should be abandoned.
+    fn confirm_discard(&mut self) -> bool {
         let state = self.state.lock().expect("state lock poisoned");
         if !state.dirty || state.events.is_empty() {
             return true;
         }
         drop(state);
-        let _pause = HotkeyPause::new(&self.state);
-        rfd::MessageDialog::new()
-            .set_title("Unsaved recording")
-            .set_description("Discard the unsaved recording?")
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .set_level(rfd::MessageLevel::Warning)
-            .show()
-            == rfd::MessageDialogResult::Yes
+        let answer = {
+            let _pause = HotkeyPause::new(&self.state);
+            rfd::MessageDialog::new()
+                .set_title("Unsaved recording")
+                .set_description("Save the recording before continuing?")
+                .set_buttons(rfd::MessageButtons::YesNoCancel)
+                .set_level(rfd::MessageLevel::Warning)
+                .show()
+        };
+        match answer {
+            rfd::MessageDialogResult::Yes => {
+                self.save();
+                // Saving can be cancelled or fail, which leaves the recording unsaved.
+                !self.state.lock().expect("state lock poisoned").dirty
+            }
+            rfd::MessageDialogResult::No => true,
+            _ => false,
+        }
     }
 
     fn open(&mut self) {
@@ -508,62 +521,77 @@ impl ClickCraft {
         }
     }
 
+    fn apply_hotkey(&mut self, target: HotkeyTarget, hotkey: Hotkey) {
+        let selected = self.hotkeys.with(target, hotkey);
+        if let Err(error) = selected.validate() {
+            self.hotkey_status = error.to_string();
+            return;
+        }
+        let settings = updater::Settings {
+            auto_updates: self.auto_updates,
+            hotkeys: selected,
+        };
+        match updater::save_settings(&settings) {
+            Ok(()) => {
+                self.hotkeys = selected;
+                self.state
+                    .lock()
+                    .expect("state lock poisoned")
+                    .set_hotkeys(selected);
+                self.hotkey_status = format!("Hotkey set to {hotkey}.");
+            }
+            Err(error) => self.hotkey_status = format!("Could not save hotkeys: {error}"),
+        }
+    }
+
     fn update_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.heading("Hotkeys");
         let can_change_hotkeys = self.state.lock().expect("state lock poisoned").mode == Mode::Idle;
-        let mut selected_hotkeys = self.hotkeys;
-        ui.add_enabled_ui(can_change_hotkeys, |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Start / stop recording");
-                egui::ComboBox::from_id_salt("record-hotkey")
-                    .selected_text(format!("{:?}", selected_hotkeys.record))
-                    .show_ui(ui, |ui| {
-                        for hotkey in Hotkey::ALL {
-                            ui.add_enabled_ui(selected_hotkeys.playback != hotkey, |ui| {
-                                ui.selectable_value(
-                                    &mut selected_hotkeys.record,
-                                    hotkey,
-                                    format!("{hotkey:?}"),
-                                );
-                            });
+        let capturing = self.state.lock().expect("state lock poisoned").capturing();
+        ui.add_enabled_ui(can_change_hotkeys || capturing.is_some(), |ui| {
+            for (target, label) in [
+                (HotkeyTarget::Record, "Start / stop recording"),
+                (HotkeyTarget::Playback, "Play / stop playback"),
+            ] {
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    let active = capturing == Some(target);
+                    let text = if active {
+                        "Press new hotkey... (Esc to cancel)".to_owned()
+                    } else {
+                        self.hotkeys.get(target).to_string()
+                    };
+                    let response = ui.add_sized([210.0, 24.0], egui::Button::new(text));
+                    if response.clicked() {
+                        let mut state = self.state.lock().expect("state lock poisoned");
+                        if active {
+                            state.cancel_capture();
+                        } else {
+                            state.start_capture(target);
+                            self.hotkey_status.clear();
                         }
-                    });
-            });
-            ui.horizontal(|ui| {
-                ui.label("Play / stop playback");
-                egui::ComboBox::from_id_salt("playback-hotkey")
-                    .selected_text(format!("{:?}", selected_hotkeys.playback))
-                    .show_ui(ui, |ui| {
-                        for hotkey in Hotkey::ALL {
-                            ui.add_enabled_ui(selected_hotkeys.record != hotkey, |ui| {
-                                ui.selectable_value(
-                                    &mut selected_hotkeys.playback,
-                                    hotkey,
-                                    format!("{hotkey:?}"),
-                                );
-                            });
-                        }
-                    });
-            });
+                        drop(state);
+                        ui.memory_mut(|memory| memory.surrender_focus(response.id));
+                    }
+                    if ui.button("Reset").clicked() {
+                        self.apply_hotkey(target, Hotkeys::default().get(target));
+                    }
+                });
+            }
         });
-        if !can_change_hotkeys {
+        if !can_change_hotkeys && capturing.is_none() {
             ui.small("Stop recording or playback before changing hotkeys.");
         }
-        if selected_hotkeys != self.hotkeys {
-            let settings = updater::Settings {
-                auto_updates: self.auto_updates,
-                hotkeys: selected_hotkeys,
-            };
-            match updater::save_settings(&settings) {
-                Ok(()) => {
-                    self.hotkeys = selected_hotkeys;
-                    self.state.lock().expect("state lock poisoned").hotkeys = selected_hotkeys;
-                    self.hotkey_status = "Hotkeys saved.".into();
-                }
-                Err(error) => {
-                    self.hotkey_status = format!("Could not save hotkeys: {error}");
-                }
-            }
+        let captured = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .take_captured();
+        if let Some((target, hotkey)) = captured {
+            self.apply_hotkey(target, hotkey);
+        }
+        if capturing.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         ui.label(&self.hotkey_status);
         ui.separator();
@@ -650,6 +678,12 @@ impl ClickCraft {
                 }
             },
         );
+        if !open {
+            self.state
+                .lock()
+                .expect("state lock poisoned")
+                .cancel_capture();
+        }
         self.settings_open = open;
     }
 }
@@ -778,7 +812,6 @@ impl eframe::App for ClickCraft {
                     self.save();
                 }
                 if toolbar_button(ui, mode == Mode::Idle && count > 0, "Clear", "Clear recording", ToolbarIcon::Clear) {
-                    let _pause = HotkeyPause::new(&self.state);
                     if self.confirm_discard() {
                         let mut state = self.state.lock().expect("state lock poisoned");
                         state.events.clear();

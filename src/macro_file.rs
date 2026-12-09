@@ -1,7 +1,7 @@
 use rdev::EventType;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::Hotkeys;
+use crate::hotkey::{is_modifier, Hotkeys, Modifiers};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_EVENTS: usize = 1_000_000;
@@ -37,13 +37,24 @@ impl MacroFile {
             return Err("Macro contains too many events.".into());
         }
         let mut previous = 0;
+        let mut held = std::collections::HashSet::new();
         for event in &self.events {
             if event.at_ms < previous || event.at_ms > MAX_DURATION_MS {
                 return Err("Macro timestamps must be ordered and within 24 hours.".into());
             }
             match event.event {
+                EventType::KeyPress(key) if is_modifier(key) => {
+                    held.insert(key);
+                }
+                EventType::KeyRelease(key) if is_modifier(key) => {
+                    held.remove(&key);
+                }
                 EventType::KeyPress(key) | EventType::KeyRelease(key)
-                    if key == hotkeys.record.key() || key == hotkeys.playback.key() =>
+                    if [hotkeys.record, hotkeys.playback].iter().any(|hotkey| {
+                        hotkey.key == key
+                            && (matches!(event.event, EventType::KeyRelease(_))
+                                || hotkey.modifiers == Modifiers::from_keys(held.iter()))
+                    }) =>
                 {
                     return Err(
                         "The configured hotkeys are reserved for ClickCraft controls.".into(),
@@ -141,8 +152,8 @@ mod tests {
             event: EventType::KeyPress(Key::F6),
         }]);
         let hotkeys = Hotkeys {
-            record: crate::engine::Hotkey::F6,
-            playback: crate::engine::Hotkey::F7,
+            record: crate::hotkey::Hotkey::new(Key::F6, Modifiers::default()),
+            playback: crate::hotkey::Hotkey::new(Key::F7, Modifiers::default()),
         };
         assert!(file.validate_with_hotkeys(hotkeys).is_err());
         assert!(file.validate_with_hotkeys(Hotkeys::default()).is_ok());
