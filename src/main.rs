@@ -1,3 +1,4 @@
+mod builder;
 mod engine;
 mod hotkey;
 mod macro_file;
@@ -15,8 +16,9 @@ use std::{
     time::Duration,
 };
 
+use builder::Action;
 use eframe::egui::{self, Color32, RichText};
-use engine::{Message, Mode, State};
+use engine::{BuilderCapture, BuilderCaptured, Message, Mode, State};
 use hotkey::{Hotkey, HotkeyTarget, Hotkeys};
 use macro_file::MacroFile;
 
@@ -158,6 +160,14 @@ struct ClickCraft {
     update_tx: Sender<UpdateMessage>,
     update_rx: Receiver<UpdateMessage>,
     auto_install_pending: bool,
+    builder_mode: bool,
+    builder_actions: Vec<Action>,
+    builder_dirty: bool,
+    builder_document: bool,
+    recording_generation: u64,
+    builder_duration: u64,
+    builder_drag: Option<usize>,
+    mode_status: String,
 }
 
 struct HotkeyPause {
@@ -196,21 +206,27 @@ impl ClickCraft {
             ),
             egui::TextureOptions::NEAREST,
         );
-        let (auto_updates, hotkeys, update_status) = match updater::load_settings() {
+        let (auto_updates, hotkeys, builder_mode, update_status) = match updater::load_settings() {
             Ok(settings) => (
                 settings.auto_updates,
                 settings.hotkeys,
+                settings.builder_mode,
                 if settings.auto_updates {
                     "Automatic updates are enabled.".to_owned()
                 } else {
                     "Automatic updates are disabled.".to_owned()
                 },
             ),
-            Err(error) => (false, Hotkeys::default(), error),
+            Err(error) => (false, Hotkeys::default(), false, error),
         };
         let mut initial_state = State::default();
         initial_state.hotkeys = hotkeys;
-        initial_state.message = format!("Ready. Press {} to record.", hotkeys.record);
+        initial_state.builder_mode = builder_mode;
+        initial_state.message = if builder_mode {
+            "Macro builder ready.".into()
+        } else {
+            format!("Ready. Press {} to record.", hotkeys.record)
+        };
         let state = Arc::new(Mutex::new(initial_state));
         let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
@@ -244,6 +260,14 @@ impl ClickCraft {
             update_tx,
             update_rx,
             auto_install_pending: false,
+            builder_mode,
+            builder_actions: Vec::new(),
+            builder_dirty: false,
+            builder_document: builder_mode,
+            recording_generation: 0,
+            builder_duration: 0,
+            builder_drag: None,
+            mode_status: String::new(),
         };
         if app.auto_updates {
             app.check_for_updates(&cc.egui_ctx);
@@ -258,15 +282,15 @@ impl ClickCraft {
     // Only prompts while the recording is unsaved; returns false if the action should be abandoned.
     fn confirm_discard(&mut self) -> bool {
         let state = self.state.lock().expect("state lock poisoned");
-        if !state.dirty || state.events.is_empty() {
+        if !state.dirty || (state.events.is_empty() && !self.builder_document) {
             return true;
         }
         drop(state);
         let answer = {
             let _pause = HotkeyPause::new(&self.state);
             rfd::MessageDialog::new()
-                .set_title("Unsaved recording")
-                .set_description("Save the recording before continuing?")
+                .set_title("Unsaved macro")
+                .set_description("Save the macro before continuing?")
                 .set_buttons(rfd::MessageButtons::YesNoCancel)
                 .set_level(rfd::MessageLevel::Warning)
                 .show()
@@ -305,11 +329,9 @@ impl ClickCraft {
         })();
         match result {
             Ok(file) => {
-                let mut state = self.state.lock().expect("state lock poisoned");
-                state.events = file.events;
-                state.dirty = false;
-                state.message = format!("Loaded {} events.", state.events.len());
-                self.path = Some(path);
+                if let Err(error) = self.load_macro(file, path) {
+                    self.set_message(format!("Could not open macro: {error}"));
+                }
             }
             Err(error) => self.set_message(format!("Could not open macro: {error}")),
         }
@@ -330,19 +352,30 @@ impl ClickCraft {
         else {
             return;
         };
-        let file = MacroFile::new(
-            self.state
-                .lock()
-                .expect("state lock poisoned")
-                .events
-                .clone(),
-        );
+        let file = if self.builder_document {
+            match self.builder_file() {
+                Ok(file) => file,
+                Err(error) => {
+                    self.set_message(format!("Could not save macro: {error}"));
+                    return;
+                }
+            }
+        } else {
+            MacroFile::new(
+                self.state
+                    .lock()
+                    .expect("state lock poisoned")
+                    .events
+                    .clone(),
+            )
+        };
         let result = file
             .validate_with_hotkeys(self.hotkeys)
             .and_then(|()| serde_json::to_vec_pretty(&file).map_err(|e| e.to_string()))
             .and_then(|bytes| fs::write(&path, bytes).map_err(|e| e.to_string()));
         match result {
             Ok(()) => {
+                self.builder_dirty = false;
                 let mut state = self.state.lock().expect("state lock poisoned");
                 state.dirty = false;
                 state.message = format!("Saved {} events.", state.events.len());
@@ -352,16 +385,108 @@ impl ClickCraft {
         }
     }
 
+    fn builder_file(&self) -> Result<MacroFile, String> {
+        let (events, _) = builder::compile(&self.builder_actions)?;
+        let mut file = MacroFile::new(events);
+        file.actions = Some(self.builder_actions.clone());
+        Ok(file)
+    }
+
+    fn load_macro(&mut self, file: MacroFile, path: PathBuf) -> Result<(), String> {
+        let actions = match file.actions {
+            Some(actions) => Some(actions),
+            None if self.builder_mode => Some(builder::from_recording(&file.events)?),
+            None => None,
+        };
+        let duration = actions
+            .as_ref()
+            .map(|actions| builder::compile(actions).map(|(_, duration)| duration))
+            .transpose()?;
+        self.builder_document = actions.is_some();
+        self.builder_actions = actions.unwrap_or_default();
+        self.builder_duration = duration.unwrap_or(0);
+        self.builder_dirty = false;
+        let mut state = self.state.lock().expect("state lock poisoned");
+        state.events = file.events;
+        state.dirty = false;
+        state.builder_has_actions = self.builder_document && !self.builder_actions.is_empty();
+        state.message = format!("Loaded {} events.", state.events.len());
+        self.path = Some(path);
+        Ok(())
+    }
+
+    fn switch_mode(&mut self, builder_mode: bool) -> Result<(), String> {
+        let mut state = self.state.lock().expect("state lock poisoned");
+        if state.mode != Mode::Idle {
+            return Err("Stop recording or playback before switching modes.".into());
+        }
+        if builder_mode {
+            if !self.builder_document {
+                self.builder_actions = builder::from_recording(&state.events)?;
+                self.builder_document = true;
+            }
+            self.builder_dirty = state.dirty;
+        } else if self.builder_document {
+            let (events, duration) = builder::compile(&self.builder_actions)?;
+            state.events = events;
+            self.builder_duration = duration;
+            state.dirty = self.builder_dirty;
+        }
+        state.builder_has_actions =
+            self.builder_document && (!self.builder_actions.is_empty() || self.builder_dirty);
+        state.builder_mode = builder_mode;
+        state.cancel_builder_capture();
+        state.message = if builder_mode {
+            "Macro builder ready."
+        } else {
+            "Recorder ready."
+        }
+        .into();
+        self.builder_mode = builder_mode;
+        Ok(())
+    }
+
+    fn sync_recording_generation(&mut self) {
+        let generation = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .recording_generation;
+        if generation != self.recording_generation {
+            self.recording_generation = generation;
+            self.builder_document = false;
+            self.builder_actions.clear();
+            self.builder_dirty = false;
+            self.builder_duration = 0;
+            self.path = None;
+        }
+    }
+
     fn play(&mut self, ctx: &egui::Context) {
+        let builder_file = if self.builder_document {
+            if self.builder_actions.is_empty() {
+                self.set_message("Add an action or open a builder macro first.");
+                return;
+            }
+            match self.builder_file() {
+                Ok(file) => Some(file),
+                Err(error) => {
+                    self.set_message(format!("Cannot play macro: {error}"));
+                    return;
+                }
+            }
+        } else {
+            None
+        };
         let mut state = self.state.lock().expect("state lock poisoned");
         if state.mode != Mode::Idle {
             return;
         }
-        if state.events.is_empty() {
+        if !self.builder_document && state.events.is_empty() {
             state.message = "Record or open a macro first.".into();
             return;
         }
-        let file = MacroFile::new(state.events.clone());
+        let file = builder_file.unwrap_or_else(|| MacroFile::new(state.events.clone()));
         if let Err(error) = file.validate_with_hotkeys(self.hotkeys) {
             state.message = format!("Cannot play macro: {error}");
             return;
@@ -429,6 +554,7 @@ impl ClickCraft {
                 Message::ListenerFailed(error) => {
                     self.listener_failed = true;
                     let mut state = self.state.lock().expect("state lock poisoned");
+                    state.cancel_builder_capture();
                     if state.mode == Mode::Recording {
                         state.toggle_recording();
                     }
@@ -443,6 +569,7 @@ impl ClickCraft {
                         Err(error) => format!("Playback failed: {error}"),
                     };
                     if self.close_after_playback {
+                        self.close_after_playback = false;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
@@ -511,7 +638,10 @@ impl ClickCraft {
         }
         if self.auto_install_pending {
             let state = self.state.lock().expect("state lock poisoned");
-            let can_install = state.mode == Mode::Idle && !state.dirty;
+            let can_install = state.mode == Mode::Idle
+                && !state.dirty
+                && !self.builder_dirty
+                && !state.builder_capturing();
             drop(state);
             if can_install {
                 if let Some(update) = self.available_update.clone() {
@@ -530,6 +660,7 @@ impl ClickCraft {
         let settings = updater::Settings {
             auto_updates: self.auto_updates,
             hotkeys: selected,
+            builder_mode: self.builder_mode,
         };
         match updater::save_settings(&settings) {
             Ok(()) => {
@@ -545,6 +676,42 @@ impl ClickCraft {
     }
 
     fn update_settings_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.heading("Mode");
+        let can_change_mode = self.state.lock().expect("state lock poisoned").mode == Mode::Idle;
+        let mut selected_mode = self.builder_mode;
+        ui.add_enabled_ui(can_change_mode, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut selected_mode, false, "Recorder");
+                ui.selectable_value(&mut selected_mode, true, "Macro builder");
+            });
+        });
+        if selected_mode != self.builder_mode {
+            let _pause = HotkeyPause::new(&self.state);
+            let previous_mode = self.builder_mode;
+            let settings = updater::Settings {
+                auto_updates: self.auto_updates,
+                hotkeys: self.hotkeys,
+                builder_mode: selected_mode,
+            };
+            match self.switch_mode(selected_mode) {
+                Ok(()) => match updater::save_settings(&settings) {
+                    Ok(()) => self.mode_status.clear(),
+                    Err(error) => {
+                        if let Err(rollback) = self.switch_mode(previous_mode) {
+                            self.mode_status = format!("Could not save mode: {error}. Could not restore previous mode: {rollback}");
+                        } else {
+                            self.mode_status = format!("Could not save mode: {error}");
+                        }
+                    }
+                },
+                Err(error) => self.mode_status = format!("Could not switch mode: {error}"),
+            }
+        }
+        if !can_change_mode {
+            ui.small("Stop recording or playback before switching modes.");
+        }
+        ui.label(&self.mode_status);
+        ui.separator();
         ui.heading("Hotkeys");
         let can_change_hotkeys = self.state.lock().expect("state lock poisoned").mode == Mode::Idle;
         let capturing = self.state.lock().expect("state lock poisoned").capturing();
@@ -607,6 +774,7 @@ impl ClickCraft {
             let settings = updater::Settings {
                 auto_updates: self.auto_updates,
                 hotkeys: self.hotkeys,
+                builder_mode: self.builder_mode,
             };
             match updater::save_settings(&settings) {
                 Ok(()) if self.auto_updates => self.check_for_updates(ctx),
@@ -633,7 +801,10 @@ impl ClickCraft {
             }
             if let Some(update) = self.available_update.clone() {
                 let state = self.state.lock().expect("state lock poisoned");
-                let can_install = state.mode == Mode::Idle && !state.dirty;
+                let can_install = state.mode == Mode::Idle
+                    && !state.dirty
+                    && !self.builder_dirty
+                    && !state.builder_capturing();
                 drop(state);
                 if ui
                     .add_enabled(
@@ -659,18 +830,20 @@ impl ClickCraft {
             egui::ViewportId::from_hash_of("settings"),
             egui::ViewportBuilder::default()
                 .with_title("ClickCraft Settings")
-                .with_inner_size([500.0, 340.0])
+                .with_inner_size([500.0, 440.0])
                 .with_min_inner_size([390.0, 300.0]),
             |child_ctx, class| {
                 if class == egui::ViewportClass::Embedded {
                     egui::Window::new("Settings")
                         .open(&mut open)
                         .show(child_ctx, |ui| {
-                            self.update_settings_ui(ui, ctx);
+                            egui::ScrollArea::vertical()
+                                .show(ui, |ui| self.update_settings_ui(ui, ctx));
                         });
                 } else {
                     egui::CentralPanel::default().show(child_ctx, |ui| {
-                        self.update_settings_ui(ui, ctx);
+                        egui::ScrollArea::vertical()
+                            .show(ui, |ui| self.update_settings_ui(ui, ctx));
                     });
                     if child_ctx.input(|input| input.viewport().close_requested()) {
                         open = false;
@@ -686,10 +859,260 @@ impl ClickCraft {
         }
         self.settings_open = open;
     }
+
+    fn process_builder_capture(&mut self) {
+        let captured = self
+            .state
+            .lock()
+            .expect("state lock poisoned")
+            .take_builder_captured();
+        match captured {
+            Some(BuilderCaptured::Position(index, x, y)) => {
+                let updated = match self.builder_actions.get_mut(index) {
+                    Some(Action::Click {
+                        x: old_x, y: old_y, ..
+                    }) => {
+                        *old_x = x;
+                        *old_y = y;
+                        true
+                    }
+                    Some(Action::Recorded {
+                        event: rdev::EventType::MouseMove { x: old_x, y: old_y },
+                        ..
+                    }) => {
+                        *old_x = x as f64;
+                        *old_y = y as f64;
+                        true
+                    }
+                    _ => false,
+                };
+                if updated {
+                    self.builder_dirty = true;
+                    self.state.lock().expect("state lock poisoned").dirty = true;
+                    self.set_message(format!("Click location set to {x}, {y}."));
+                }
+            }
+            Some(BuilderCaptured::Key(index, key)) => {
+                if let Some(Action::Key { key: old_key }) = self.builder_actions.get_mut(index) {
+                    *old_key = key;
+                    self.builder_dirty = true;
+                    self.state.lock().expect("state lock poisoned").dirty = true;
+                    self.set_message(format!("Key set to {key}."));
+                }
+            }
+            Some(BuilderCaptured::Cancelled) => self.set_message("Selection cancelled."),
+            None => {}
+        }
+    }
+
+    fn show_builder(&mut self, ctx: &egui::Context) {
+        let (mode, message, capturing) = {
+            let state = self.state.lock().expect("state lock poisoned");
+            (state.mode, state.message.clone(), state.builder_capturing())
+        };
+        let enabled = mode == Mode::Idle && !capturing;
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.image((self.logo.id(), egui::vec2(48.0, 48.0)));
+                ui.vertical(|ui| {
+                    ui.heading("ClickCraft — Macro builder");
+                    ui.label(format!("{} actions{}", self.builder_actions.len(), if self.builder_dirty { " · Unsaved" } else { "" }));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(SETTINGS_ICON).size(22.0))).on_hover_text("Settings").clicked() {
+                        self.settings_open = true;
+                    }
+                });
+            });
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(enabled, egui::Button::new("+ Mouse click")).clicked() {
+                    self.builder_actions.push(Action::Click { button: rdev::Button::Left, x: 0, y: 0 });
+                    self.builder_dirty = true;
+                }
+                if ui.add_enabled(enabled, egui::Button::new("+ Key press")).clicked() {
+                    self.builder_actions.push(Action::Key { key: Hotkey::new(rdev::Key::Return, Default::default()) });
+                    self.builder_dirty = true;
+                }
+                if ui.add_enabled(enabled, egui::Button::new("+ Wait")).clicked() {
+                    self.builder_actions.push(Action::Wait { ms: 500 });
+                    self.builder_dirty = true;
+                }
+                ui.label("Drag the handle to reorder.");
+            });
+            let mut remove = None;
+            let mut reorder = None;
+            let mut drop_target = None;
+            let mut capture = None;
+            egui::Frame::new().fill(Color32::from_rgb(48, 59, 72)).inner_margin(8.0).show(ui, |ui| {
+                *ui.visuals_mut() = egui::Visuals::dark();
+                let available = (ui.available_height() - 115.0).max(85.0);
+                let len = self.builder_actions.len();
+                egui::ScrollArea::vertical().id_salt("builder-actions").max_height(available).show_rows(ui, 52.0, len.max(1), |ui, range| {
+                    if len == 0 {
+                        ui.label("Add an action to start building your macro.");
+                    }
+                    for index in range.filter(|&index| index < len) {
+                        let action = &mut self.builder_actions[index];
+                        let row = ui.push_id(index, |ui| ui.allocate_ui(egui::vec2(ui.available_width(), 52.0), |ui| {
+                            ui.horizontal_wrapped(|ui| {
+                            let handle = ui.add_enabled(enabled, egui::Label::new("::").sense(egui::Sense::drag())).on_hover_text("Drag to reorder");
+                            if handle.drag_started() {
+                                self.builder_drag = Some(index);
+                            }
+                            ui.label(format!("{}.", index + 1));
+                            ui.add_enabled_ui(enabled, |ui| {
+                                match action {
+                                    Action::Click { button, x, y } => {
+                                        ui.strong("Mouse click");
+                                        egui::ComboBox::from_id_salt(("button", index))
+                                            .selected_text(format!("{button:?}"))
+                                            .show_ui(ui, |ui| {
+                                                for choice in [rdev::Button::Left, rdev::Button::Right, rdev::Button::Middle] {
+                                                    if ui.selectable_value(button, choice, format!("{choice:?}")).changed() {
+                                                        self.builder_dirty = true;
+                                                    }
+                                                }
+                                            });
+                                        ui.label("X");
+                                        self.builder_dirty |= ui.add(egui::DragValue::new(x)).changed();
+                                        ui.label("Y");
+                                        self.builder_dirty |= ui.add(egui::DragValue::new(y)).changed();
+                                        if ui.button("Pick location").clicked() {
+                                            capture = Some(BuilderCapture::Position(index));
+                                        }
+                                    }
+                                    Action::Key { key } => {
+                                        ui.strong("Key press");
+                                        ui.label(key.to_string());
+                                        if ui.button("Choose key").clicked() {
+                                            capture = Some(BuilderCapture::Key(index));
+                                        }
+                                        if ui.button("Esc key").on_hover_text("Use Escape as the key").clicked() {
+                                            *key = Hotkey::new(rdev::Key::Escape, Default::default());
+                                            self.builder_dirty = true;
+                                        }
+                                    }
+                                    Action::Wait { ms } => {
+                                        ui.strong("Wait");
+                                        self.builder_dirty |= ui.add(egui::DragValue::new(ms).range(1..=86_400_000).suffix(" ms")).changed();
+                                    }
+                                    Action::Recorded { event, delay_ms } => {
+                                        match event {
+                                            rdev::EventType::MouseMove { x, y } => {
+                                                ui.strong("Recorded mouse move");
+                                                ui.label("X");
+                                                self.builder_dirty |= ui.add(egui::DragValue::new(x)).changed();
+                                                ui.label("Y");
+                                                self.builder_dirty |= ui.add(egui::DragValue::new(y)).changed();
+                                                if ui.button("Pick location").clicked() {
+                                                    capture = Some(BuilderCapture::Position(index));
+                                                }
+                                            }
+                                            _ => { ui.strong(format!("Recorded {event:?}")); }
+                                        }
+                                        ui.label("After");
+                                        self.builder_dirty |= ui.add(egui::DragValue::new(delay_ms).range(0..=86_400_000).suffix(" ms")).changed();
+                                    }
+                                }
+                                if ui.add_enabled(index > 0, egui::Button::new("↑")).on_hover_text("Move up").clicked() {
+                                    reorder = Some((index, index - 1));
+                                }
+                                if ui.add_enabled(index + 1 < len, egui::Button::new("↓")).on_hover_text("Move down").clicked() {
+                                    reorder = Some((index, index + 1));
+                                }
+                                if ui.button("Remove").clicked() {
+                                    remove = Some(index);
+                                }
+                            });
+                            });
+                        })).inner;
+                        if ctx.input(|input| input.pointer.hover_pos().is_some_and(|p| row.response.rect.contains(p) && ui.clip_rect().contains(p))) {
+                            drop_target = Some(index);
+                        }
+                    }
+                });
+            });
+            if ctx.input(|input| input.pointer.any_released()) {
+                if let (Some(from), Some(to)) = (self.builder_drag.take(), drop_target) {
+                    reorder = Some((from, to));
+                }
+            }
+            if let Some((from, to)) = reorder {
+                if from != to {
+                    builder::reorder(&mut self.builder_actions, from, to);
+                    self.builder_dirty = true;
+                }
+            }
+            if let Some(index) = remove {
+                self.builder_actions.remove(index);
+                self.builder_dirty = true;
+            }
+            {
+                let mut state = self.state.lock().expect("state lock poisoned");
+                state.dirty = self.builder_dirty;
+                state.builder_has_actions = !self.builder_actions.is_empty() || self.builder_dirty;
+            }
+            if let Some(capture) = capture {
+                if self.listener_failed {
+                    self.set_message("Global input is unavailable; check permissions and restart ClickCraft.");
+                } else {
+                    self.state.lock().expect("state lock poisoned").start_builder_capture(capture);
+                    self.set_message(match capture {
+                        BuilderCapture::Position(_) => "Left-click a screen location (the click reaches that app), or press Esc to cancel.",
+                        BuilderCapture::Key(_) => "Press a key or key combination, or press Esc to cancel.",
+                    });
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                if mode == Mode::Playing {
+                    if ui.button("Stop").clicked() { self.cancel.store(true, Ordering::SeqCst); }
+                } else if ui.add_enabled(enabled && !self.builder_actions.is_empty(), egui::Button::new("Play")).clicked() {
+                    self.play(ctx);
+                }
+                if ui.add_enabled(enabled, egui::Button::new("Open")).clicked() { self.open(); }
+                if ui.add_enabled(enabled && (self.builder_dirty || !self.builder_actions.is_empty()), egui::Button::new("Save")).clicked() { self.save(); }
+                if ui.add_enabled(enabled && (self.builder_dirty || !self.builder_actions.is_empty()), egui::Button::new("Clear")).clicked() && self.confirm_discard() {
+                    self.builder_actions.clear();
+                    self.builder_dirty = false;
+                    self.path = None;
+                    let mut state = self.state.lock().expect("state lock poisoned");
+                    state.events.clear();
+                    state.dirty = false;
+                    state.builder_has_actions = false;
+                    drop(state);
+                    self.set_message("Builder macro cleared.");
+                }
+                ui.add_enabled_ui(enabled, |ui| {
+                    ui.label("Speed");
+                    ui.add(egui::Slider::new(&mut self.speed, 0.25..=4.0).suffix("×"));
+                    ui.label("Repeat");
+                    egui::ComboBox::from_id_salt("builder-repeat").selected_text(repeat_label(self.repeats)).show_ui(ui, |ui| {
+                        for count in [1, 2, 5, 10, 25, 100] {
+                            ui.selectable_value(&mut self.repeats, Some(count), repeat_label(Some(count)));
+                        }
+                        ui.selectable_value(&mut self.repeats, None, "Continuous");
+                        if ui.button("Custom...").clicked() {
+                            if let Some(repeats) = self.repeats { self.custom_repeats = repeats; }
+                            self.repeat_custom_open = true;
+                        }
+                    });
+                    ui.label("Delay");
+                    ui.add(egui::DragValue::new(&mut self.delay).range(0..=60).suffix(" s"));
+                });
+            });
+            ui.label(RichText::new(message).strong());
+            ui.small(format!("{}  Play / stop playback", self.hotkeys.playback));
+        });
+        self.show_repeat_dialog(ctx, enabled);
+        self.show_settings(ctx);
+    }
 }
 
 impl eframe::App for ClickCraft {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_recording_generation();
+        self.process_builder_capture();
         self.process_messages(ctx);
         self.process_update_messages(ctx);
         if ctx.input(|i| i.viewport().close_requested()) {
@@ -703,6 +1126,10 @@ impl eframe::App for ClickCraft {
             }
         }
 
+        if self.builder_mode {
+            self.show_builder(ctx);
+            return;
+        }
         let (mode, count, duration, dirty, message) = {
             let state = self.state.lock().expect("state lock poisoned");
             (
@@ -712,6 +1139,12 @@ impl eframe::App for ClickCraft {
                 state.dirty,
                 state.message.clone(),
             )
+        };
+        let has_macro = count > 0 || (self.builder_document && !self.builder_actions.is_empty());
+        let duration = if self.builder_document {
+            self.builder_duration
+        } else {
+            duration
         };
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(8.0);
@@ -780,11 +1213,7 @@ impl eframe::App for ClickCraft {
                     ),
                     if mode == Mode::Recording { ToolbarIcon::Stop } else { ToolbarIcon::Record },
                 ) {
-                    self.state
-                        .lock()
-                        .expect("state lock poisoned")
-                        .toggle_recording();
-                    self.path = None;
+                    self.state.lock().expect("state lock poisoned").toggle_recording();
                 }
                 if mode == Mode::Playing {
                     if toolbar_button(
@@ -798,7 +1227,7 @@ impl eframe::App for ClickCraft {
                     }
                 } else if toolbar_button(
                     ui,
-                    mode == Mode::Idle && count > 0,
+                    mode == Mode::Idle && has_macro,
                     "Play",
                     &format!("Play recording ({})", self.hotkeys.playback),
                     ToolbarIcon::Play,
@@ -808,15 +1237,20 @@ impl eframe::App for ClickCraft {
                 if toolbar_button(ui, mode == Mode::Idle, "Open", "Open recording", ToolbarIcon::Open) {
                     self.open();
                 }
-                if toolbar_button(ui, mode == Mode::Idle && count > 0, "Save", "Save recording", ToolbarIcon::Save) {
+                if toolbar_button(ui, mode == Mode::Idle && has_macro, "Save", "Save recording", ToolbarIcon::Save) {
                     self.save();
                 }
-                if toolbar_button(ui, mode == Mode::Idle && count > 0, "Clear", "Clear recording", ToolbarIcon::Clear) {
+                if toolbar_button(ui, mode == Mode::Idle && has_macro, "Clear", "Clear recording", ToolbarIcon::Clear) {
                     if self.confirm_discard() {
                         let mut state = self.state.lock().expect("state lock poisoned");
                         state.events.clear();
                         state.dirty = false;
+                        state.builder_has_actions = false;
                         state.message = "Recording cleared.".into();
+                        self.builder_document = false;
+                        self.builder_actions.clear();
+                        self.builder_dirty = false;
+                        self.builder_duration = 0;
                         self.path = None;
                     }
                 }
@@ -912,6 +1346,48 @@ fn main() -> eframe::Result {
 mod tests {
     use super::*;
 
+    fn test_app(ctx: &egui::Context) -> ClickCraft {
+        let logo = ctx.load_texture(
+            "test-logo",
+            egui::ColorImage::new([1, 1], Color32::WHITE),
+            egui::TextureOptions::default(),
+        );
+        let (tx, rx) = mpsc::channel();
+        let (update_tx, update_rx) = mpsc::channel();
+        ClickCraft {
+            logo,
+            state: Arc::new(Mutex::new(State::default())),
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            rx,
+            path: None,
+            speed: 1.0,
+            repeats: Some(1),
+            custom_repeats: 1,
+            repeat_custom_open: false,
+            delay: 3,
+            listener_failed: false,
+            close_after_playback: false,
+            settings_open: false,
+            auto_updates: false,
+            hotkeys: Hotkeys::default(),
+            hotkey_status: String::new(),
+            update_status: "Automatic updates are disabled.".into(),
+            available_update: None,
+            update_tx,
+            update_rx,
+            auto_install_pending: false,
+            builder_mode: false,
+            builder_actions: Vec::new(),
+            builder_dirty: false,
+            builder_document: false,
+            recording_generation: 0,
+            builder_duration: 0,
+            builder_drag: None,
+            mode_status: String::new(),
+        }
+    }
+
     #[test]
     fn toolbar_buttons_fit_and_respect_enabled_state() {
         let ctx = egui::Context::default();
@@ -985,37 +1461,7 @@ mod tests {
     #[test]
     fn settings_window_only_shows_update_controls_when_open() {
         let ctx = egui::Context::default();
-        let logo = ctx.load_texture(
-            "test-logo",
-            egui::ColorImage::new([1, 1], Color32::WHITE),
-            egui::TextureOptions::default(),
-        );
-        let (tx, rx) = mpsc::channel();
-        let (update_tx, update_rx) = mpsc::channel();
-        let mut app = ClickCraft {
-            logo,
-            state: Arc::new(Mutex::new(State::default())),
-            cancel: Arc::new(AtomicBool::new(false)),
-            tx,
-            rx,
-            path: None,
-            speed: 1.0,
-            repeats: Some(1),
-            custom_repeats: 1,
-            repeat_custom_open: false,
-            delay: 3,
-            listener_failed: false,
-            close_after_playback: false,
-            settings_open: false,
-            auto_updates: false,
-            hotkeys: Hotkeys::default(),
-            hotkey_status: String::new(),
-            update_status: "Automatic updates are disabled.".into(),
-            available_update: None,
-            update_tx,
-            update_rx,
-            auto_install_pending: false,
-        };
+        let mut app = test_app(&ctx);
         let render = |app: &mut ClickCraft| {
             ctx.run(egui::RawInput::default(), |ctx| app.show_settings(ctx))
                 .shapes
@@ -1038,5 +1484,217 @@ mod tests {
             .any(|label| label == "Automatically install updates when idle"));
         app.settings_open = false;
         assert!(render(&mut app).is_empty());
+    }
+
+    #[test]
+    fn builder_rows_can_be_dragged_to_reorder() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.builder_mode = true;
+        app.builder_actions = vec![Action::Wait { ms: 100 }, Action::Wait { ms: 200 }];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 390.0));
+        let run = |app: &mut ClickCraft, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_builder(ctx),
+            )
+        };
+        let _ = run(&mut app, vec![]);
+        let output = run(&mut app, vec![]);
+        let handles: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == "::" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(handles.len(), 2);
+        let first = handles[0];
+        let second = handles[1];
+        let _ = run(
+            &mut app,
+            vec![
+                egui::Event::PointerMoved(first),
+                egui::Event::PointerButton {
+                    pos: first,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let _ = run(&mut app, vec![egui::Event::PointerMoved(second)]);
+        let _ = run(
+            &mut app,
+            vec![egui::Event::PointerButton {
+                pos: second,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        assert_eq!(
+            app.builder_actions,
+            vec![Action::Wait { ms: 200 }, Action::Wait { ms: 100 }]
+        );
+        assert!(app.builder_dirty);
+    }
+
+    #[test]
+    fn builder_controls_remain_visible_at_minimum_window_size() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.builder_mode = true;
+        app.builder_actions = vec![Action::Wait { ms: 500 }; 8];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(620.0, 360.0));
+        let render = |app: &mut ClickCraft| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show_builder(ctx),
+            )
+        };
+        let _ = render(&mut app);
+        let output = render(&mut app);
+        for label in [
+            "Play",
+            "Open",
+            "Save",
+            "Clear",
+            "Ready. Press F8 to record.",
+        ] {
+            let visible = output.shapes.iter().any(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.job.text == label => {
+                    let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                    screen.contains_rect(rect) && shape.clip_rect.contains_rect(rect)
+                }
+                _ => false,
+            });
+            assert!(visible, "{label} is not fully visible");
+        }
+    }
+
+    #[test]
+    fn loaded_recording_and_edits_carry_between_modes() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        let events = vec![
+            macro_file::TimedEvent {
+                at_ms: 10,
+                event: rdev::EventType::MouseMove { x: 10.0, y: 20.0 },
+            },
+            macro_file::TimedEvent {
+                at_ms: 20,
+                event: rdev::EventType::ButtonPress(rdev::Button::Left),
+            },
+            macro_file::TimedEvent {
+                at_ms: 90,
+                event: rdev::EventType::ButtonRelease(rdev::Button::Left),
+            },
+        ];
+        let path = PathBuf::from("recording.clickcraft");
+        app.load_macro(MacroFile::new(events.clone()), path.clone())
+            .unwrap();
+        app.switch_mode(true).unwrap();
+        assert_eq!(builder::compile(&app.builder_actions).unwrap().0, events);
+        assert_eq!(app.path.as_ref(), Some(&path));
+        app.builder_actions.push(Action::Wait { ms: 500 });
+        app.builder_dirty = true;
+        app.switch_mode(false).unwrap();
+        assert!(app.state.lock().unwrap().dirty);
+        assert_eq!(app.state.lock().unwrap().events, events);
+        assert_eq!(app.builder_duration, 590);
+        assert_eq!(
+            app.builder_file().unwrap().actions.as_ref(),
+            Some(&app.builder_actions)
+        );
+        app.switch_mode(true).unwrap();
+        assert!(app.builder_dirty);
+        assert!(matches!(
+            app.builder_actions.last(),
+            Some(Action::Wait { ms: 500 })
+        ));
+        assert_eq!(app.path.as_ref(), Some(&path));
+    }
+
+    #[test]
+    fn both_modes_open_both_macro_types_and_new_recording_replaces_builder() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.switch_mode(true).unwrap();
+        let events = vec![macro_file::TimedEvent {
+            at_ms: 5,
+            event: rdev::EventType::KeyPress(rdev::Key::KeyA),
+        }];
+        app.load_macro(
+            MacroFile::new(events.clone()),
+            PathBuf::from("recorded.clickcraft"),
+        )
+        .unwrap();
+        assert_eq!(builder::compile(&app.builder_actions).unwrap().0, events);
+        let actions = vec![Action::Wait { ms: 250 }];
+        let mut file = MacroFile::new(vec![]);
+        file.actions = Some(actions.clone());
+        app.switch_mode(false).unwrap();
+        app.load_macro(file, PathBuf::from("builder.clickcraft"))
+            .unwrap();
+        assert_eq!(app.builder_file().unwrap().actions, Some(actions.clone()));
+        assert_eq!(app.builder_duration, 250);
+        {
+            let mut state = app.state.lock().unwrap();
+            state.dirty = true;
+            state.toggle_recording();
+            assert_eq!(state.mode, Mode::Idle);
+            state.dirty = false;
+            state.toggle_recording();
+            assert_eq!(state.mode, Mode::Recording);
+            state.toggle_recording();
+        }
+        app.sync_recording_generation();
+        assert!(!app.builder_document);
+        assert!(app.builder_actions.is_empty());
+        assert!(app.path.is_none());
+    }
+
+    #[test]
+    fn recorded_rows_are_virtualized() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(&ctx);
+        app.builder_mode = true;
+        app.builder_actions = vec![
+            Action::Recorded {
+                event: rdev::EventType::KeyPress(rdev::Key::KeyA),
+                delay_ms: 1,
+            };
+            10_000
+        ];
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 390.0));
+        let render = |app: &mut ClickCraft| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| app.show_builder(ctx),
+            )
+        };
+        let _ = render(&mut app);
+        let output = render(&mut app);
+        let rows = output.shapes.iter().filter(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Recorded KeyPress(KeyA)"
+        )).count();
+        assert!(
+            rows > 0 && rows < 20,
+            "expected only visible rows, got {rows}"
+        );
     }
 }

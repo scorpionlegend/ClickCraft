@@ -42,6 +42,15 @@ On Windows, macOS, and Linux, open **Settings** in the app and enable **Automati
 2. Select playback speed, repeat mode, and start delay. Repeat mode offers preset counts, a custom count, or continuous playback. Press **F9** or Play, then switch to the intended application before the delay ends. Press **F9** or Stop playback to cancel. The start delay applies only before the first repetition.
 3. Use **Save** and **Open** to store and reload `.clickcraft` JSON files. Save a recording before starting another, or discard it with Clear.
 
+### Macro builder
+
+Open **Settings** and select **Macro builder** to build or edit a macro instead of recording one. The selected mode is remembered. The current macro, its unsaved changes, and its file carry over when switching modes; either mode can open recorder or builder files.
+
+- Add mouse clicks, key presses, and waits. Edit the values directly in each row. For a click, enter the screen coordinates or choose **Pick location** and left-click the desired point on the desktop. The selection click also reaches the application under the pointer. For a key, choose **Choose key** and press a key or combination; use **Esc key** to add Escape itself. Press Escape to cancel a selection. Location and key selection require global input permissions.
+- Recordings appear as individual recorded input events with their delays, including mouse movement, button presses and releases, scrolling, and key presses and releases. Reordering or removing those events can change how held buttons and keys behave. Mouse movement coordinates and event delays can be edited directly.
+- Drag a row's `::` handle to reorder actions, or use its up/down buttons. Actions run from top to bottom. Clicks and key presses last 50 milliseconds; add waits to control timing, including between repetitions.
+- Play, repeat, save, and reopen builder macros with the controls below the list. Builder files retain their editable actions and require a ClickCraft version with builder support. The recording hotkey is disabled in builder mode; the playback hotkey still works.
+
 Macros use absolute screen coordinates and physical key positions. Use the same display arrangement, scaling, and keyboard layout when replaying. Playback sends real input to the active desktop; review the target and use a start delay, especially with repeated playback. Cancelling playback attempts to release any keys or buttons it pressed. Recording may contain sensitive input; store macro files accordingly.
 
 The input backend currently does not capture drag movement or middle-button clicks on macOS, and some system-reserved or unsupported keys and buttons may not replay on every platform.

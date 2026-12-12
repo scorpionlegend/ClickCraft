@@ -1,13 +1,16 @@
 use rdev::EventType;
 use serde::{Deserialize, Serialize};
 
-use crate::hotkey::{is_modifier, Hotkeys, Modifiers};
+use crate::{
+    builder::{self, Action},
+    hotkey::{is_modifier, Hotkeys, Modifiers},
+};
 
 const FORMAT_VERSION: u32 = 1;
 const MAX_EVENTS: usize = 1_000_000;
 const MAX_DURATION_MS: u64 = 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TimedEvent {
     pub at_ms: u64,
@@ -19,6 +22,8 @@ pub struct TimedEvent {
 pub struct MacroFile {
     pub version: u32,
     pub events: Vec<TimedEvent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actions: Option<Vec<Action>>,
 }
 
 impl MacroFile {
@@ -26,6 +31,7 @@ impl MacroFile {
         Self {
             version: FORMAT_VERSION,
             events,
+            actions: None,
         }
     }
 
@@ -35,6 +41,11 @@ impl MacroFile {
         }
         if self.events.len() > MAX_EVENTS {
             return Err("Macro contains too many events.".into());
+        }
+        if let Some(actions) = &self.actions {
+            if builder::compile(actions)?.0 != self.events {
+                return Err("Builder actions do not match macro events.".into());
+            }
         }
         let mut previous = 0;
         let mut held = std::collections::HashSet::new();
@@ -110,6 +121,7 @@ mod tests {
             MacroFile {
                 version: 2,
                 events: vec![],
+                actions: None,
             },
             MacroFile::new(vec![
                 TimedEvent {
@@ -157,5 +169,29 @@ mod tests {
         };
         assert!(file.validate_with_hotkeys(hotkeys).is_err());
         assert!(file.validate_with_hotkeys(Hotkeys::default()).is_ok());
+    }
+
+    #[test]
+    fn builder_actions_round_trip_and_must_match_events() {
+        let actions = vec![
+            Action::Click {
+                button: rdev::Button::Left,
+                x: -12,
+                y: 34,
+            },
+            Action::Wait { ms: 500 },
+            Action::Key {
+                key: crate::hotkey::Hotkey::new(Key::Return, Modifiers::default()),
+            },
+            Action::Wait { ms: 250 },
+        ];
+        let mut file = MacroFile::new(builder::compile(&actions).unwrap().0);
+        file.actions = Some(actions.clone());
+        let mut restored: MacroFile =
+            serde_json::from_slice(&serde_json::to_vec(&file).unwrap()).unwrap();
+        restored.validate_with_hotkeys(Hotkeys::default()).unwrap();
+        assert_eq!(restored.actions, Some(actions));
+        restored.events.remove(0);
+        assert!(restored.validate_with_hotkeys(Hotkeys::default()).is_err());
     }
 }

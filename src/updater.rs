@@ -33,6 +33,7 @@ pub struct AvailableUpdate {
 pub struct Settings {
     pub auto_updates: bool,
     pub hotkeys: Hotkeys,
+    pub builder_mode: bool,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -506,9 +507,11 @@ mod tests {
         let older: Settings = serde_json::from_str(r#"{"auto_updates":true}"#).unwrap();
         assert!(older.auto_updates);
         assert_eq!(older.hotkeys, Hotkeys::default());
+        assert!(!older.builder_mode);
 
         let settings = Settings {
             auto_updates: false,
+            builder_mode: true,
             hotkeys: Hotkeys {
                 record: Hotkey::new(Key::F6, Modifiers::default()),
                 playback: Hotkey::new(Key::F7, Modifiers::default()),
@@ -517,6 +520,7 @@ mod tests {
         let restored: Settings =
             serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap();
         assert_eq!(restored.hotkeys, settings.hotkeys);
+        assert!(restored.builder_mode);
     }
 
     #[test]
